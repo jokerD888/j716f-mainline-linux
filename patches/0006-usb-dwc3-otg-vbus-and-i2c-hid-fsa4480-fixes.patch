@@ -1,0 +1,133 @@
+Subject: [PATCH 06/06] usb: dwc3-qcom OTG VBUS override, fsa4480 vio supply, and quiet detached i2c-hid
+
+- drivers/hid/i2c-hid/i2c-hid-core.c:
+  Downgrade -ENXIO report transfer errors to dev_dbg so a detached magnetic
+  keyboard/touchpad does not flood dmesg.
+- drivers/usb/dwc3/{core.h,core.c,dwc3-qcom-legacy.c}:
+  Wire dwc3_qcom_legacy_glue_ops (pre_set_role / pre_run_stop) so OTG role
+  switches toggle QSCRATCH VBUS override cleanly on SM8250.
+- drivers/usb/typec/mux/fsa4480.c:
+  Enable optional vio regulator alongside vcc with a short settle delay so
+  FSA4480 (15-0043) probes reliably on TB-J716F.
+
+diff --git a/drivers/hid/i2c-hid/i2c-hid-core.c b/drivers/hid/i2c-hid/i2c-hid-core.c
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -348,8 +348,12 @@ static int i2c_hid_get_report(struct i2c_hid *ihid,
+ 	error = i2c_hid_xfer(ihid, ihid->cmdbuf, length,
+ 			     ihid->rawbuf, recv_len + sizeof(__le16));
+ 	if (error) {
+-		dev_err(&ihid->client->dev,
+-			"failed to get a report from device: %d\n", error);
++		if (error == -ENXIO)
++			dev_dbg(&ihid->client->dev,
++				"failed to get a report from detached device: %d\n", error);
++		else
++			dev_err(&ihid->client->dev,
++				"failed to get a report from device: %d\n", error);
+ 		return error;
+ 	}
+ 
+@@ -447,8 +451,12 @@ static int i2c_hid_set_or_send_report(struct i2c_hid *ihid,
+ 
+ 	error = i2c_hid_xfer(ihid, ihid->cmdbuf, length, NULL, 0);
+ 	if (error) {
+-		dev_err(&ihid->client->dev,
+-			"failed to set a report to device: %d\n", error);
++		if (error == -ENXIO)
++			dev_dbg(&ihid->client->dev,
++				"failed to set a report to detached device: %d\n", error);
++		else
++			dev_err(&ihid->client->dev,
++				"failed to set a report to device: %d\n", error);
+ 		return error;
+ 	}
+ 
+diff --git a/drivers/usb/dwc3/core.h b/drivers/usb/dwc3/core.h
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -1009,6 +1009,7 @@ struct dwc3_glue_ops {
+ 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
+ 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+ };
++extern const struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops;
+ 
+ /**
+  * struct dwc3 - representation of our controller
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -2391,6 +2391,11 @@ static int dwc3_probe(struct platform_device *pdev)
+ 
+ 	dwc->dev = &pdev->dev;
+ 	dwc->glue_ops = NULL;
++#if IS_ENABLED(CONFIG_USB_DWC3_QCOM)
++	if (pdev->dev.parent && pdev->dev.parent->of_node &&
++	    of_device_is_compatible(pdev->dev.parent->of_node, "qcom,dwc3"))
++		dwc->glue_ops = &dwc3_qcom_legacy_glue_ops;
++#endif
+ 
+ 	probe_data.dwc = dwc;
+ 	probe_data.res = res;
+diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -18,6 +18,8 @@
+ #include <linux/platform_device.h>
+ #include <linux/phy/phy.h>
+ #include <linux/usb/of.h>
++#include <linux/usb/role.h>
++#include "core.h"
+ #include <linux/reset.h>
+ #include <linux/iopoll.h>
+ #include <linux/usb/hcd.h>
+@@ -913,6 +915,30 @@ static const struct dev_pm_ops dwc3_qcom_dev_pm_ops = {
+ 			   NULL)
+ };
+ 
++static void dwc3_qcom_legacy_pre_set_role(struct dwc3 *dwc, enum usb_role role)
++{
++	struct dwc3_qcom *qcom = dwc->dev->parent ? dev_get_drvdata(dwc->dev->parent) : NULL;
++
++	if (!qcom || !qcom->qscratch_base || qcom->is_suspended)
++		return;
++	dwc3_qcom_vbus_override_enable(qcom, role != USB_ROLE_HOST);
++}
++
++static void dwc3_qcom_legacy_pre_run_stop(struct dwc3 *dwc, bool is_on)
++{
++	struct dwc3_qcom *qcom = dwc->dev->parent ? dev_get_drvdata(dwc->dev->parent) : NULL;
++
++	if (!is_on || !qcom || !qcom->qscratch_base || qcom->is_suspended)
++		return;
++	dwc3_qcom_vbus_override_enable(qcom, true);
++}
++
++const struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops = {
++	.pre_set_role = dwc3_qcom_legacy_pre_set_role,
++	.pre_run_stop = dwc3_qcom_legacy_pre_run_stop,
++};
++EXPORT_SYMBOL_GPL(dwc3_qcom_legacy_glue_ops);
++
+ static const struct of_device_id dwc3_qcom_of_match[] = {
+ 	{ .compatible = "qcom,dwc3" },
+ 	{ }
+diff --git a/drivers/usb/typec/mux/fsa4480.c b/drivers/usb/typec/mux/fsa4480.c
+--- a/drivers/usb/typec/mux/fsa4480.c
++++ b/drivers/usb/typec/mux/fsa4480.c
+@@ -269,8 +269,14 @@ static int fsa4480_probe(struct i2c_client *client)
+ 
+ 	ret = devm_regulator_get_enable_optional(dev, "vcc");
+ 	if (ret && ret != -ENODEV)
+-		return dev_err_probe(dev, ret, "Failed to get regulator\n");
++		return dev_err_probe(dev, ret, "Failed to get vcc regulator\n");
++
++	ret = devm_regulator_get_enable_optional(dev, "vio");
++	if (ret && ret != -ENODEV)
++		return dev_err_probe(dev, ret, "Failed to get vio regulator\n");
++
++	usleep_range(3000, 5000);
+ 
+ 	ret = regmap_read(fsa->regmap, FSA4480_DEVICE_ID, &val);
+ 	if (ret)
+ 		return dev_err_probe(dev, -ENODEV, "FSA4480 not found\n");

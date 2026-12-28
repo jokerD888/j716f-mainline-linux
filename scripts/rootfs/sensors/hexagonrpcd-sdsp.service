@@ -1,0 +1,13 @@
+[Unit]
+Description=Qualcomm FastRPC Daemon for SLPI Sensor Core (SDSP)
+After=systemd-udevd.service
+ConditionPathExists=/dev/fastrpc-sdsp
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -s -R /usr/share/qcom/sm8250/lenovo/j716f
+Restart=on-failure
+RestartSec=200ms
+
+[Install]
+WantedBy=multi-user.target

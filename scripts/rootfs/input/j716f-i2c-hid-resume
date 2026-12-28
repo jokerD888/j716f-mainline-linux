@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Rebind Lenovo TB-J716F I2C-HID TouchPad (1-0060) & Keyboard (4-0061) on resume if detached/late.
+case "${1:-}" in
+  post)
+    (
+      sleep 1
+      for dev in 1-0060 4-0061; do
+        if [ -e "/sys/bus/i2c/devices/$dev" ] && [ ! -e "/sys/bus/i2c/devices/$dev/driver" ]; then
+          echo "$dev" > /sys/bus/i2c/drivers/i2c_hid_of/bind 2>/dev/null || true
+        fi
+      done
+    ) &
+    ;;
+esac
+exit 0

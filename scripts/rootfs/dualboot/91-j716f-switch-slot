@@ -1,0 +1,2 @@
+# Allow desktop user to trigger verified one-click OS / Fastboot switching from TB-J716F Control Center
+ubuntu ALL=(root) NOPASSWD: /usr/local/sbin/j716f-switch-slot

@@ -1,0 +1,13 @@
+[Unit]
+Description=TB-J716F GNOME Wayland Auto-Rotate Daemon (iio-sensor-proxy -> Mutter)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/j716f-auto-rotate
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

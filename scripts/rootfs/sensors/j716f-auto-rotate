@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""
+j716f-auto-rotate:
+Native Wayland auto-rotation helper for Lenovo TB-J716F on GNOME 46 / Mutter.
+
+Why needed:
+  TB-J716F's magnetic keyboard cover exposes an always-present I2C Elan TouchPad
+  (1-0060), which causes Mutter to remain in non-touch (laptop) mode and set
+  PanelOrientationManaged=false. Using SW_TABLET_MODE=1 would cause libinput to
+  disable the I2C touchpad. This lightweight daemon bridges iio-sensor-proxy
+  directly to org.gnome.Mutter.DisplayConfig while keeping the keyboard and
+  touchpad 100% enabled and respecting GNOME's orientation-lock setting.
+"""
+import logging
+import signal
+import sys
+
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="j716f-auto-rotate: %(message)s",
+)
+log = logging.getLogger("j716f-auto-rotate")
+
+ORIENTATION_TO_TRANSFORM = {
+    "normal": 0,      # META_MONITOR_TRANSFORM_NORMAL (0 deg landscape)
+    "left-up": 1,     # META_MONITOR_TRANSFORM_90 (90 deg CCW portrait)
+    "bottom-up": 2,   # META_MONITOR_TRANSFORM_180 (180 deg inverted landscape)
+    "right-up": 3,    # META_MONITOR_TRANSFORM_270 (270 deg CCW portrait)
+}
+
+SENSOR_BUS_NAME = "net.hadess.SensorProxy"
+SENSOR_OBJ_PATH = "/net/hadess/SensorProxy"
+SENSOR_IFACE = "net.hadess.SensorProxy"
+
+MUTTER_BUS_NAME = "org.gnome.Mutter.DisplayConfig"
+MUTTER_OBJ_PATH = "/org/gnome/Mutter/DisplayConfig"
+MUTTER_IFACE = "org.gnome.Mutter.DisplayConfig"
+
+
+class AutoRotator:
+    def __init__(self, loop: GLib.MainLoop):
+        self.loop = loop
+        self.sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.ses_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.settings = Gio.Settings.new("org.gnome.settings-daemon.peripherals.touchscreen")
+        self.locked = self.settings.get_boolean("orientation-lock")
+        self.last_orientation = None
+        self.sensor_proxy = None
+
+        self.settings.connect("changed::orientation-lock", self.on_lock_changed)
+
+        Gio.bus_watch_name_on_connection(
+            self.sys_bus,
+            SENSOR_BUS_NAME,
+            Gio.BusNameWatcherFlags.AUTO_START,
+            self.on_sensor_appeared,
+            self.on_sensor_vanished,
+        )
+
+    def on_lock_changed(self, settings, key):
+        self.locked = settings.get_boolean(key)
+        log.info("orientation-lock changed -> %s", self.locked)
+        if not self.locked and self.last_orientation:
+            self.apply_orientation(self.last_orientation)
+
+    def on_sensor_appeared(self, conn, name, owner):
+        log.info("SensorProxy appeared (%s)", owner)
+        try:
+            self.sensor_proxy = Gio.DBusProxy.new_sync(
+                self.sys_bus,
+                Gio.DBusProxyFlags.NONE,
+                None,
+                SENSOR_BUS_NAME,
+                SENSOR_OBJ_PATH,
+                SENSOR_IFACE,
+                None,
+            )
+            self.sensor_proxy.connect("g-properties-changed", self.on_sensor_props_changed)
+            self.sensor_proxy.call_sync("ClaimAccelerometer", None, Gio.DBusCallFlags.NONE, 5000, None)
+            orient_v = self.sensor_proxy.get_cached_property("AccelerometerOrientation")
+            if orient_v is not None:
+                orient = orient_v.unpack()
+                log.info("initial orientation=%s locked=%s", orient, self.locked)
+                self.last_orientation = orient
+                if not self.locked:
+                    self.apply_orientation(orient)
+        except Exception as exc:
+            log.warning("failed to bind SensorProxy: %s", exc)
+
+    def on_sensor_vanished(self, conn, name):
+        log.info("SensorProxy vanished; waiting for restart")
+        self.sensor_proxy = None
+
+    def on_sensor_props_changed(self, proxy, changed, invalidated):
+        props = changed.unpack()
+        if "HasAccelerometer" in props and props["HasAccelerometer"]:
+            try:
+                proxy.call_sync("ClaimAccelerometer", None, Gio.DBusCallFlags.NONE, 5000, None)
+            except Exception as exc:
+                log.warning("re-claim failed: %s", exc)
+        if "AccelerometerOrientation" in props:
+            orient = props["AccelerometerOrientation"]
+            log.info("orientation changed -> %s (locked=%s)", orient, self.locked)
+            self.last_orientation = orient
+            if not self.locked:
+                self.apply_orientation(orient)
+
+    def apply_orientation(self, orientation: str):
+        target_tf = ORIENTATION_TO_TRANSFORM.get(orientation)
+        if target_tf is None:
+            return
+        try:
+            state = self.ses_bus.call_sync(
+                MUTTER_BUS_NAME,
+                MUTTER_OBJ_PATH,
+                MUTTER_IFACE,
+                "GetCurrentState",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+            ).unpack()
+        except Exception as exc:
+            log.warning("GetCurrentState failed: %s", exc)
+            return
+
+        serial, monitors, logical_monitors, _props = state
+
+        # Only auto-rotate when the built-in display is the sole active logical monitor
+        if len(logical_monitors) != 1:
+            return
+
+        x, y, scale, cur_tf, is_primary, lm_mons, _lm_props = logical_monitors[0]
+        if len(lm_mons) != 1:
+            return
+
+        connector = lm_mons[0][0]
+        # Verify built-in monitor and find its current mode ID
+        builtin = False
+        cur_mode_id = None
+        for mon_spec, modes, mon_props in monitors:
+            if mon_spec[0] == connector:
+                builtin = bool(mon_props.get("is-builtin", False))
+                for mode in modes:
+                    mode_id, _w, _h, _rate, _pref_scale, _scales, mode_props = mode
+                    if mode_props.get("is-current", False):
+                        cur_mode_id = mode_id
+                        break
+                break
+
+        if not builtin or not cur_mode_id:
+            return
+        if cur_tf == target_tf:
+            return
+
+        log.info("rotating %s (%s scale=%.2f) transform %d -> %d", connector, cur_mode_id, scale, cur_tf, target_tf)
+        # ApplyMonitorsConfig(serial, method=1 [temporary], logical_monitors, properties)
+        args = GLib.Variant(
+            "(uua(iiduba(ssa{sv}))a{sv})",
+            (
+                serial,
+                1,
+                [(x, y, float(scale), target_tf, bool(is_primary), [(connector, cur_mode_id, {})])],
+                {},
+            ),
+        )
+        try:
+            self.ses_bus.call_sync(
+                MUTTER_BUS_NAME,
+                MUTTER_OBJ_PATH,
+                MUTTER_IFACE,
+                "ApplyMonitorsConfig",
+                args,
+                None,
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+            )
+        except Exception as exc:
+            log.warning("ApplyMonitorsConfig failed: %s", exc)
+
+
+def main():
+    loop = GLib.MainLoop()
+    AutoRotator(loop)
+    signal.signal(signal.SIGTERM, lambda *_: loop.quit())
+    signal.signal(signal.SIGINT, lambda *_: loop.quit())
+    loop.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

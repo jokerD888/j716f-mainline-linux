@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="udc", RUN+="/bin/systemctl --no-block restart j716f-usb-gadget.service"

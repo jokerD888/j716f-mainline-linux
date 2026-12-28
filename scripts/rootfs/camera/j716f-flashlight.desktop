@@ -1,0 +1,33 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Flashlight
+Name[zh_CN]=手电筒
+Comment=Toggle the rear LED flashlight
+Comment[zh_CN]=开关后置 LED 手电筒
+Exec=/usr/local/bin/j716f-flashlight toggle
+Icon=torch-enabled-symbolic
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+Actions=High;Medium;Low;Off;
+
+[Desktop Action High]
+Name=High Brightness
+Name[zh_CN]=高亮度开启
+Exec=/usr/local/bin/j716f-flashlight on 180
+
+[Desktop Action Medium]
+Name=Medium Brightness
+Name[zh_CN]=中亮度开启
+Exec=/usr/local/bin/j716f-flashlight on 100
+
+[Desktop Action Low]
+Name=Low Brightness
+Name[zh_CN]=低亮度开启
+Exec=/usr/local/bin/j716f-flashlight on 40
+
+[Desktop Action Off]
+Name=Turn Off
+Name[zh_CN]=关闭手电筒
+Exec=/usr/local/bin/j716f-flashlight off

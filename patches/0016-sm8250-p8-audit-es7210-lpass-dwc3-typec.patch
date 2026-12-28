@@ -1,0 +1,620 @@
+Subject: [PATCH 16/16] arm64: qcom: sm8250: fix ES7210 warning, LPASS idle clocks, DWC3 PM resume & Type-C wake
+
+Clean up P8 audit findings in kernel drivers:
+- sound/soc/codecs/es7210.c: remove leftover DIAGNOSTIC forced BIAS_ON that
+  caused a boot-time soc_probe_component() WARNING and Runtime PM underflow;
+  move ADC clock/power gating from atomic .trigger() into sleepable
+  .mute_stream() and park ADCs low-power at idle.
+- drivers/usb/dwc3/dwc3-qcom-legacy.c: synchronize runtime PM active state
+  in dwc3_qcom_pm_resume() so a6f8800.usb can use power/control=auto without
+  causing child a600000.usb -EBUSY (-16) resume failures after s2idle.
+- drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c: enable IRQ wake on
+  PMIC_TYPEC_VBUS_IRQ so plugging in USB-C wakes s2idle cleanly.
+- drivers/pinctrl/qcom/pinctrl-lpass-lpi*: add Runtime PM (1s autosuspend)
+  so 33c0000.pinctrl releases LPASS_HW_MACRO/DCODEC votes when idle.
+- sound/soc/codecs/lpass-{va,tx}-macro.c: call pm_runtime_idle() after probe
+  and guard fsgen clock gate with runtime PM so all idle LPASS audio clocks
+  drop to 0 and unblock ADSP sleep/island mode.
+- sound/soc/qcom/qdsp6/q6asm.c & drivers/media/i2c/ov13b10.c: drop duplicate
+  debug log and 4 dead __maybe_unused register tables.
+
+diff --git a/sound/soc/codecs/es7210.c b/sound/soc/codecs/es7210.c
+--- a/sound/soc/codecs/es7210.c
++++ b/sound/soc/codecs/es7210.c
+@@ -191,9 +191,20 @@
+ 	 * The reference driver leaves 0x13 at 0x00 and uses 0x03 in the
+ 	 * MUTERANGE registers to mute.
+ 	 */
++	if (!mute) {
++		/*
++		 * Release ADC clock gate & power-down in sleepable mute_stream
++		 * context instead of atomic .trigger() (I2C regmap can sleep).
++		 */
++		regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x20);
++		regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x00);
++	}
+ 	regmap_write(es7210->regmap, ES7210_ADC34_MUTERANGE_REG14, val);
+ 	regmap_write(es7210->regmap, ES7210_ADC12_MUTERANGE_REG15, val);
+-
++	if (mute) {
++		regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x3f);
++		regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x3f);
++	}
+ 	return 0;
+ }
+ 
+@@ -292,50 +303,11 @@
+ 	return 0;
+ }
+ 
+-/*
+- * Reg 0x01 gates the ADC clocks and reg 0x06 holds the ADCs in power-down.
+- * Both must be released when a capture stream starts, otherwise the ADC
+- * produces silence while the I2S bus still clocks out zeros.
+- */
+-static int es7210_trigger(struct snd_pcm_substream *substream, int cmd,
+-			  struct snd_soc_dai *dai)
+-{
+-	struct es7210_priv *es7210 = snd_soc_component_get_drvdata(dai->component);
+-
+-	/*
+-	 * Values captured from the vendor driver while it was enabled:
+-	 * 0x01 = 0x20 and 0x06 = 0x00. The disabled state is 0x3f on both.
+-	 */
+-	switch (cmd) {
+-	case SNDRV_PCM_TRIGGER_START:
+-	case SNDRV_PCM_TRIGGER_RESUME:
+-	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE: {
+-		int r1, r2, v1 = -1;
+-
+-		r1 = regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x20);
+-		r2 = regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x00);
+-		regmap_read(es7210->regmap, ES7210_CLOCK_OFF_REG01, &v1);
+-		break;
+-	}
+-	case SNDRV_PCM_TRIGGER_STOP:
+-	case SNDRV_PCM_TRIGGER_SUSPEND:
+-	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+-		regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x3f);
+-		regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x3f);
+-		break;
+-	default:
+-		return 0;
+-	}
+-
+-	return 0;
+-}
+-
+ static const struct snd_soc_dai_ops es7210_dai_ops = {
+ 	.hw_params	= es7210_hw_params,
+ 	.set_fmt	= es7210_set_dai_fmt,
+ 	.set_sysclk	= es7210_set_sysclk,
+ 	.mute_stream	= es7210_mute,
+-	.trigger	= es7210_trigger,
+ };
+ 
+ static struct snd_soc_dai_driver es7210_dai = {
+@@ -569,26 +541,9 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	/*
+-	 * DIAGNOSTIC (2026-10-19): force the codec out of BIAS_OFF.
+-	 *
+-	 * DAPM never powers this chain up on its own: the "Capture" AIF_OUT
+-	 * widget fails dapm_generic_check_power() because
+-	 * is_connected_output_ep() returns 0 (it walks edges[OUT] looking for
+-	 * an endpoint, while Capture's paths live in edges[IN] as
+-	 * ADCx -> Capture). With bias_level stuck at Off the ADCs never run
+-	 * and every captured sample is zero, even though the register file
+-	 * below is written correctly.
+-	 *
+-	 * Setting BIAS_ON here bypasses that check so we can find out whether
+-	 * the codec actually produces data once powered. If it does, the real
+-	 * fix is to repair the DAPM power check; this is only a probe.
+-	 */
+-	ret = snd_soc_component_force_bias_level(component, SND_SOC_BIAS_ON);
+-	if (ret)
+-		dev_warn(component->dev, "force bias ON failed: %d\n", ret);
+-	else
+-		dev_info(component->dev, "forced BIAS_ON for mic bring-up test\n");
++	/* Park ADC clocks & power-down at idle until a capture stream unmutes */
++	regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x3f);
++	regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x3f);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -892,6 +892,15 @@
+ 
+ 	qcom->pm_suspended = false;
+ 
++	/*
++	 * Synchronize runtime PM state with hardware after dwc3_qcom_resume()
++	 * so child dwc3 (a600000.usb) never hits -EBUSY when parent was
++	 * runtime-suspended before s2idle.
++	 */
++	pm_runtime_disable(dev);
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -679,8 +679,11 @@
+ 
+ 	pmic_typec_port->tcpm_port = tcpm_port;
+ 
+-	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
++	for (i = 0; i < pmic_typec_port->nr_irqs; i++) {
+ 		enable_irq(pmic_typec_port->irq_data[i].irq);
++		if (pmic_typec_port->irq_data[i].virq == PMIC_TYPEC_VBUS_IRQ)
++			enable_irq_wake(pmic_typec_port->irq_data[i].irq);
++	}
+ 
+ done:
+ 	if (ret)
+@@ -694,8 +697,11 @@
+ 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
+ 	int i;
+ 
+-	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
++	for (i = 0; i < pmic_typec_port->nr_irqs; i++) {
++		if (pmic_typec_port->irq_data[i].virq == PMIC_TYPEC_VBUS_IRQ)
++			disable_irq_wake(pmic_typec_port->irq_data[i].irq);
+ 		disable_irq(pmic_typec_port->irq_data[i].irq);
++	}
+ 
+ 	disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
+ }
+diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+@@ -11,6 +11,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm.h>
++#include <linux/pm_runtime.h>
+ #include <linux/seq_file.h>
+ 
+ #include <linux/pinctrl/pinconf-generic.h>
+@@ -43,19 +44,35 @@
+ 			 unsigned int addr)
+ {
+ 	u32 pin_offset;
++	int val;
++	bool rpm = pm_runtime_enabled(state->dev);
++
++	if (rpm && pm_runtime_resume_and_get(state->dev) < 0)
++		return 0;
+ 
+ 	if (state->data->flags & LPI_FLAG_USE_PREDEFINED_PIN_OFFSET)
+ 		pin_offset = state->data->groups[pin].pin_offset;
+ 	else
+ 		pin_offset = LPI_TLMM_REG_OFFSET * pin;
+ 
+-	return ioread32(state->tlmm_base + pin_offset + addr);
++	val = ioread32(state->tlmm_base + pin_offset + addr);
++
++	if (rpm) {
++		pm_runtime_mark_last_busy(state->dev);
++		pm_runtime_put_autosuspend(state->dev);
++	}
++
++	return val;
+ }
+ 
+ static int lpi_gpio_write(struct lpi_pinctrl *state, unsigned int pin,
+ 			  unsigned int addr, unsigned int val)
+ {
+ 	u32 pin_offset;
++	bool rpm = pm_runtime_enabled(state->dev);
++
++	if (rpm && pm_runtime_resume_and_get(state->dev) < 0)
++		return -EIO;
+ 
+ 	if (state->data->flags & LPI_FLAG_USE_PREDEFINED_PIN_OFFSET)
+ 		pin_offset = state->data->groups[pin].pin_offset;
+@@ -64,6 +81,11 @@
+ 
+ 	iowrite32(val, state->tlmm_base + pin_offset + addr);
+ 
++	if (rpm) {
++		pm_runtime_mark_last_busy(state->dev);
++		pm_runtime_put_autosuspend(state->dev);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -549,6 +571,13 @@
+ 		goto err_pinctrl;
+ 	}
+ 
++	pm_runtime_set_autosuspend_delay(dev, 1000);
++	pm_runtime_use_autosuspend(dev);
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++	pm_runtime_idle(dev);
++
+ 	return 0;
+ 
+ err_pinctrl:
+@@ -564,6 +593,10 @@
+ 	struct lpi_pinctrl *pctrl = platform_get_drvdata(pdev);
+ 	int i;
+ 
++	pm_runtime_get_sync(&pdev->dev);
++	pm_runtime_disable(&pdev->dev);
++	pm_runtime_put_noidle(&pdev->dev);
++
+ 	mutex_destroy(&pctrl->lock);
+ 	clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
+ 
+@@ -572,7 +605,7 @@
+ }
+ EXPORT_SYMBOL_GPL(lpi_pinctrl_remove);
+ 
+-static int lpi_pinctrl_suspend(struct device *dev)
++static int lpi_pinctrl_runtime_suspend(struct device *dev)
+ {
+ 	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
+ 
+@@ -580,14 +613,18 @@
+ 	return 0;
+ }
+ 
+-static int lpi_pinctrl_resume(struct device *dev)
++static int lpi_pinctrl_runtime_resume(struct device *dev)
+ {
+ 	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
+ 
+ 	return clk_bulk_prepare_enable(MAX_LPI_NUM_CLKS, pctrl->clks);
+ }
+ 
+-EXPORT_SIMPLE_DEV_PM_OPS(lpi_pinctrl_pm_ops, lpi_pinctrl_suspend, lpi_pinctrl_resume);
++const struct dev_pm_ops lpi_pinctrl_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
++	RUNTIME_PM_OPS(lpi_pinctrl_runtime_suspend, lpi_pinctrl_runtime_resume, NULL)
++};
++EXPORT_SYMBOL_GPL(lpi_pinctrl_pm_ops);
+ 
+ MODULE_DESCRIPTION("QTI LPI GPIO pin control driver");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c
+--- a/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c
+@@ -138,7 +138,7 @@
+ 	.driver = {
+ 		   .name = "qcom-sm8250-lpass-lpi-pinctrl",
+ 		   .of_match_table = lpi_pinctrl_of_match,
+-		   .pm = pm_sleep_ptr(&lpi_pinctrl_pm_ops),
++		   .pm = pm_ptr(&lpi_pinctrl_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -1041,7 +1041,7 @@
+ 			__cfg = snd_soc_component_read(comp, CDC_VA_TOP_CSR_DMIC_CFG);
+ 			__ctl = snd_soc_component_read(comp,
+ 				CDC_VA_TOP_CSR_DMIC0_CTL + (dmic / 2) * 4);
+-			pr_info("J716F-VA: clk_enable rc=%d DMIC_CFG=%#x CTL(0x%x)=%#x\n",
++			pr_debug("J716F-VA: clk_enable rc=%d DMIC_CFG=%#x CTL(0x%x)=%#x\n",
+ 				__rc, __cfg, CDC_VA_TOP_CSR_DMIC0_CTL + (dmic / 2) * 4,
+ 				__ctl);
+ 		}
+@@ -1670,12 +1670,22 @@
+ {
+ 	struct va_macro *va = to_va_macro(hw);
+ 	struct regmap *regmap = va->regmap;
++	bool rpm = pm_runtime_enabled(va->dev);
+ 	int ret;
+ 
++	if (rpm) {
++		ret = pm_runtime_resume_and_get(va->dev);
++		if (ret < 0)
++			return ret;
++	}
++
+ 	if (va->has_swr_master) {
+ 		ret = clk_prepare_enable(va->mclk);
+-		if (ret)
++		if (ret) {
++			if (rpm)
++				pm_runtime_put_autosuspend(va->dev);
+ 			return ret;
++		}
+ 	}
+ 
+ 	ret = va_macro_mclk_enable(va, true);
+@@ -1683,6 +1693,11 @@
+ 		regmap_update_bits(regmap, CDC_VA_CLK_RST_CTRL_SWR_CONTROL,
+ 				   CDC_VA_SWR_CLK_EN_MASK, CDC_VA_SWR_CLK_ENABLE);
+ 
++	if (rpm) {
++		pm_runtime_mark_last_busy(va->dev);
++		pm_runtime_put_autosuspend(va->dev);
++	}
++
+ 	return ret;
+ }
+ 
+@@ -1690,6 +1705,10 @@
+ {
+ 	struct va_macro *va = to_va_macro(hw);
+ 	struct regmap *regmap = va->regmap;
++	bool rpm = pm_runtime_enabled(va->dev);
++
++	if (rpm && pm_runtime_resume_and_get(va->dev) < 0)
++		rpm = false;
+ 
+ 	if (va->has_swr_master)
+ 		regmap_update_bits(regmap, CDC_VA_CLK_RST_CTRL_SWR_CONTROL,
+@@ -1698,6 +1717,11 @@
+ 	va_macro_mclk_enable(va, false);
+ 	if (va->has_swr_master)
+ 		clk_disable_unprepare(va->mclk);
++
++	if (rpm) {
++		pm_runtime_mark_last_busy(va->dev);
++		pm_runtime_put_autosuspend(va->dev);
++	}
+ }
+ 
+ static int fsgen_gate_is_enabled(struct clk_hw *hw)
+@@ -2039,6 +2063,8 @@
+ 		goto err_clkout;
+ 	}
+ 
++	pm_runtime_idle(dev);
++
+ 	return 0;
+ 
+ err_clkout:
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2500,6 +2500,8 @@
+ 	if (ret)
+ 		goto err_clkout;
+ 
++	pm_runtime_idle(dev);
++
+ 	return 0;
+ 
+ err_clkout:
+diff --git a/sound/soc/qcom/qdsp6/q6asm.c b/sound/soc/qcom/qdsp6/q6asm.c
+--- a/sound/soc/qcom/qdsp6/q6asm.c
++++ b/sound/soc/qcom/qdsp6/q6asm.c
+@@ -1642,10 +1642,6 @@
+ 		(unsigned long long)ab->phys, ab->size,
+ 		port->mem_map_handle, port->dsp_buf);
+ 
+-	pr_debug("J716F-READ: phys=%#llx size=%u handle=%#x seq=%u dsp_buf=%u\n",
+-		(unsigned long long)ab->phys, ab->size,
+-		port->mem_map_handle, port->dsp_buf, port->dsp_buf);
+-
+ 	port->dsp_buf++;
+ 
+ 	if (port->dsp_buf >= port->num_periods)
+diff --git a/drivers/media/i2c/ov13b10.c b/drivers/media/i2c/ov13b10.c
+--- a/drivers/media/i2c/ov13b10.c
++++ b/drivers/media/i2c/ov13b10.c
+@@ -297,93 +297,7 @@
+ 	{0x5001, 0x0f},
+ };
+ 
+-static const struct ov13b10_reg __maybe_unused mode_4160x3120_regs[] = {
+-	{0x0305, 0xaf},
+-	{0x3501, 0x0c},
+-	{0x3662, 0x92},
+-	{0x3714, 0x24},
+-	{0x3739, 0x12},
+-	{0x37c2, 0x04},
+-	{0x37d9, 0x0c},
+-	{0x37e2, 0x0a},
+-	{0x3800, 0x00},
+-	{0x3801, 0x00},
+-	{0x3802, 0x00},
+-	{0x3803, 0x08},
+-	{0x3804, 0x10},
+-	{0x3805, 0x8f},
+-	{0x3806, 0x0c},
+-	{0x3807, 0x47},
+-	{0x3808, 0x10},
+-	{0x3809, 0x40},
+-	{0x380a, 0x0c},
+-	{0x380b, 0x30},
+-	{0x380c, 0x04},
+-	{0x380d, 0x98},
+-	{0x380e, 0x0c},
+-	{0x380f, 0x7c},
+-	{0x3810, 0x00},
+-	{0x3811, 0x27},
+-	{0x3812, 0x00},
+-	{0x3813, 0x09},
+-	{0x3814, 0x01},
+-	{0x3816, 0x01},
+-	{0x3820, 0x88},
+-	{0x3c8c, 0x19},
+-	{0x4008, 0x02},
+-	{0x4009, 0x0f},
+-	{0x4050, 0x02},
+-	{0x4051, 0x09},
+-	{0x4501, 0x00},
+-	{0x4505, 0x00},
+-	{0x4837, 0x0e},
+-	{0x5000, 0xff},
+-	{0x5001, 0x0f},
+-};
+ 
+-static const struct ov13b10_reg __maybe_unused mode_4160x2340_regs[] = {
+-	{0x0305, 0xaf},
+-	{0x3501, 0x0c},
+-	{0x3662, 0x92},
+-	{0x3714, 0x24},
+-	{0x3739, 0x12},
+-	{0x37c2, 0x04},
+-	{0x37d9, 0x0c},
+-	{0x37e2, 0x0a},
+-	{0x3800, 0x00},
+-	{0x3801, 0x00},
+-	{0x3802, 0x00},
+-	{0x3803, 0x08},
+-	{0x3804, 0x10},
+-	{0x3805, 0x8f},
+-	{0x3806, 0x0c},
+-	{0x3807, 0x47},
+-	{0x3808, 0x10},
+-	{0x3809, 0x40},
+-	{0x380a, 0x09},
+-	{0x380b, 0x24},
+-	{0x380c, 0x04},
+-	{0x380d, 0x98},
+-	{0x380e, 0x0c},
+-	{0x380f, 0x7c},
+-	{0x3810, 0x00},
+-	{0x3811, 0x27},
+-	{0x3812, 0x01},
+-	{0x3813, 0x8f},
+-	{0x3814, 0x01},
+-	{0x3816, 0x01},
+-	{0x3820, 0x88},
+-	{0x3c8c, 0x19},
+-	{0x4008, 0x02},
+-	{0x4009, 0x0f},
+-	{0x4050, 0x02},
+-	{0x4051, 0x09},
+-	{0x4501, 0x00},
+-	{0x4505, 0x00},
+-	{0x4837, 0x0e},
+-	{0x5000, 0xff},
+-	{0x5001, 0x0f},
+-};
+ 
+ static const struct ov13b10_reg mode_2104x1560_regs[] = {
+ 	{0x0305, 0xaf},
+@@ -429,93 +343,7 @@
+ 	{0x5001, 0x0d},
+ };
+ 
+-static const struct ov13b10_reg __maybe_unused mode_2080x1170_regs[] = {
+-	{0x0305, 0xaf},
+-	{0x3501, 0x06},
+-	{0x3662, 0x88},
+-	{0x3714, 0x28},
+-	{0x3739, 0x10},
+-	{0x37c2, 0x14},
+-	{0x37d9, 0x06},
+-	{0x37e2, 0x0c},
+-	{0x3800, 0x00},
+-	{0x3801, 0x00},
+-	{0x3802, 0x00},
+-	{0x3803, 0x08},
+-	{0x3804, 0x10},
+-	{0x3805, 0x8f},
+-	{0x3806, 0x0c},
+-	{0x3807, 0x47},
+-	{0x3808, 0x08},
+-	{0x3809, 0x20},
+-	{0x380a, 0x04},
+-	{0x380b, 0x92},
+-	{0x380c, 0x04},
+-	{0x380d, 0x98},
+-	{0x380e, 0x06},
+-	{0x380f, 0x3e},
+-	{0x3810, 0x00},
+-	{0x3811, 0x13},
+-	{0x3812, 0x00},
+-	{0x3813, 0xc9},
+-	{0x3814, 0x03},
+-	{0x3816, 0x03},
+-	{0x3820, 0x8b},
+-	{0x3c8c, 0x18},
+-	{0x4008, 0x00},
+-	{0x4009, 0x05},
+-	{0x4050, 0x00},
+-	{0x4051, 0x05},
+-	{0x4501, 0x08},
+-	{0x4505, 0x00},
+-	{0x4837, 0x0e},
+-	{0x5000, 0xfd},
+-	{0x5001, 0x0d},
+-};
+ 
+-static const struct ov13b10_reg __maybe_unused mode_1364x768_120fps_regs[] = {
+-	{0x0305, 0xaf},
+-	{0x3011, 0x7c},
+-	{0x3501, 0x03},
+-	{0x3502, 0x00},
+-	{0x3662, 0x88},
+-	{0x3714, 0x28},
+-	{0x3739, 0x10},
+-	{0x37c2, 0x14},
+-	{0x37d9, 0x06},
+-	{0x37e2, 0x0c},
+-	{0x37e4, 0x00},
+-	{0x3800, 0x02},
+-	{0x3801, 0xe4},
+-	{0x3802, 0x03},
+-	{0x3803, 0x48},
+-	{0x3804, 0x0d},
+-	{0x3805, 0xab},
+-	{0x3806, 0x09},
+-	{0x3807, 0x60},
+-	{0x3808, 0x05},
+-	{0x3809, 0x54},
+-	{0x380a, 0x03},
+-	{0x380b, 0x00},
+-	{0x380c, 0x04},
+-	{0x380d, 0x8e},
+-	{0x380e, 0x03},
+-	{0x380f, 0x20},
+-	{0x3811, 0x07},
+-	{0x3813, 0x07},
+-	{0x3814, 0x03},
+-	{0x3816, 0x03},
+-	{0x3820, 0x8b},
+-	{0x3c8c, 0x18},
+-	{0x4008, 0x00},
+-	{0x4009, 0x05},
+-	{0x4050, 0x00},
+-	{0x4051, 0x05},
+-	{0x4501, 0x08},
+-	{0x4505, 0x04},
+-	{0x5000, 0xfd},
+-	{0x5001, 0x0d},
+-};
+ 
+ static const struct ov13b10_reg mode_2lanes_2104x1560_60fps_regs[] = {
+ 	{0x3016, 0x32},
+diff --git a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+--- a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
++++ b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+@@ -116,6 +116,7 @@
+ 	 * handle.
+ 	 */
+ 	if (ret) {
++		clk->handle = 0;
+ 		dev_dbg(clk->dev,
+ 			"J716F: LPASS core vote for %s failed (%d), continuing\n",
+ 			clk_hw_get_name(&clk->hw), ret);
+@@ -130,6 +131,9 @@
+ 	struct q6dsp_clk *clk = to_q6dsp_clk(hw);
+ 	struct q6dsp_cc *cc = dev_get_drvdata(clk->dev);
+ 
++	if (!clk->handle)
++		return;
++
+ 	cc->desc->lpass_unvote_clk(clk->dev, clk->q6dsp_clk_id, clk->handle);
+ }
+ 
+

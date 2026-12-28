@@ -1,0 +1,13 @@
+[Unit]
+Description=Mark active Linux A/B slot successful in UFS LUN4 GPT (TB-J716F bootctrl)
+DefaultDependencies=no
+After=local-fs.target systemd-udev-settle.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/j716f-mark-boot-successful
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

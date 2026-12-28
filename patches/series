@@ -1,0 +1,16 @@
+0001-drm-panel-raydium-rm69380-add-rm692e6.patch
+0002-drm-msm-sm8250-dual-dsi-cmd-fixes.patch
+0003-wifi-ath11k-qca6390-l0s-reset-and-lockup-recovery.patch
+0004-bluetooth-qca6390-ext-scan-quirk.patch
+0005-input-goodix-gt738x-and-lenovo-hid.patch
+0006-usb-dwc3-otg-vbus-and-i2c-hid-fsa4480-fixes.patch
+0007-asoc-qcom-sm8250-cs35l41-dmic-es7210.patch
+0008-asoc-qcom-q6asm-24bit-and-j716f-mi2s-24bit.patch
+0009-media-venus-sm8250-iris2-null-eos-addr.patch
+0010-drm-panel-rm692e6-vsync-backlight.patch
+0011-media-j716f-ov13b10-s5k4h7-cameras.patch
+0012-media-qcom-camss-unwind-subdevs-on-start-error.patch
+0013-i2c-qcom-cci-mark-last-busy-and-reset-on-resume.patch
+0014-drm-panel-rm692e6-dual-refresh-60hz-90hz.patch
+0015-sm8250-deep-sleep-power-optimizations.patch
+0016-sm8250-p8-audit-es7210-lpass-dwc3-typec.patch

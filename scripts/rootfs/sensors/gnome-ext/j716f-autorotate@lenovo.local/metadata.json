@@ -1,0 +1,8 @@
+{
+  "uuid": "j716f-autorotate@lenovo.local",
+  "name": "TB-J716F Control Center & Tablet Controls",
+  "description": "macOS-style hardware telemetry & quick control center, Auto Rotate, Auto Brightness slider integration, instant lock/wake fix, mic AEC indicator filter, and one-click Android/Fastboot switcher for Lenovo TB-J716F",
+  "shell-version": ["46"],
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 3
+}

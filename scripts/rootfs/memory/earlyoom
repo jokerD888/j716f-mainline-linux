@@ -1,0 +1,4 @@
+# TB-J716F 6 GiB RAM earlyoom guard:
+# Trigger before desktop freezes (<5% RAM and <5% swap), protect core desktop/SSH/proxy daemon,
+# prefer reclaiming runaway browser/WebKit tabs or heavy compiler/Node processes.
+EARLYOOM_ARGS="-r 60 -m 5 -s 5 --avoid '(^|/)(gnome-shell|systemd|sshd|dbus-daemon|verge-mihomo)$' --prefer '(^|/)(chrome|WebKitWebProces|cc1|cc1plus|ld|node|rustc|cargo)$'"

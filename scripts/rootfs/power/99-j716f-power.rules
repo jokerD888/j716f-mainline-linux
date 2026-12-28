@@ -1,0 +1,10 @@
+# Lenovo TB-J716F (SM8250) hardware runtime power management rules
+# patches/0016 synchronizes dwc3_qcom_pm_resume() runtime PM state so both parent
+# a6f8800.usb and child a600000.usb can safely runtime-suspend usb30_prim_gdsc when unplugged.
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="a6f8800.usb", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="a600000.usb", TEST=="power/control", ATTR{power/control}="auto"
+
+# UFS host controller deep power collapse (Level 5: power-down UFS device + link OFF during idle/suspend)
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="1d84000.ufshc", TEST=="rpm_lvl", ATTR{rpm_lvl}="5"
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="1d84000.ufshc", TEST=="spm_lvl", ATTR{spm_lvl}="5"
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="1d84000.ufshc", TEST=="power/control", ATTR{power/control}="auto"

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""J716F PM8150L Rear LED System Flashlight controller."""
+
+import os
+import re
+import subprocess
+import sys
+import time
+
+LED_DIR = "/sys/class/leds/white:flash-0"
+BRIGHTNESS_PATH = os.path.join(LED_DIR, "brightness")
+MAX_BRIGHTNESS_PATH = os.path.join(LED_DIR, "max_brightness")
+DEFAULT_BRIGHTNESS = 100
+STATE_FILE = f"/run/user/{os.getuid()}/j716f-flashlight.nid"
+AUTO_CLOSE_SECONDS = 2.0
+
+
+def read_int(path: str, default: int = 0) -> int:
+    try:
+        with open(path, "r", encoding="ascii") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return default
+
+
+def write_brightness(val: int) -> int:
+    max_b = read_int(MAX_BRIGHTNESS_PATH, 255)
+    clamped = max(0, min(val, max_b))
+    with open(BRIGHTNESS_PATH, "w", encoding="ascii") as f:
+        f.write(f"{clamped}\n")
+    return read_int(BRIGHTNESS_PATH, 0)
+
+
+def dbus_env() -> dict[str, str] | None:
+    if os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return dict(os.environ)
+    bus_path = f"/run/user/{os.getuid()}/bus"
+    if not os.path.exists(bus_path):
+        return None
+    return dict(os.environ, DBUS_SESSION_BUS_ADDRESS=f"unix:path={bus_path}")
+
+
+def read_state() -> tuple[int, str]:
+    try:
+        with open(STATE_FILE, "r", encoding="ascii") as f:
+            parts = f.read().strip().split()
+            if len(parts) >= 2:
+                return int(parts[0]), parts[1]
+            if len(parts) == 1:
+                return int(parts[0]), ""
+    except (OSError, ValueError):
+        pass
+    return 0, ""
+
+
+def close_notification_if_current(nid: int, token: str) -> None:
+    """Detached helper: wait AUTO_CLOSE_SECONDS, then CloseNotification if not superseded."""
+    time.sleep(AUTO_CLOSE_SECONDS)
+    cur_nid, cur_token = read_state()
+    if cur_nid != nid or cur_token != token:
+        return
+    env = dbus_env()
+    if env is None:
+        return
+    try:
+        subprocess.run(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.CloseNotification",
+                str(nid),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except Exception:
+        pass
+
+
+def notify(summary: str, body: str, icon: str) -> None:
+    env = dbus_env()
+    if env is None:
+        return
+
+    replace_id, _ = read_state()
+    try:
+        res = subprocess.run(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.Notify",
+                "手电筒",
+                str(replace_id),
+                icon,
+                summary,
+                body,
+                "[]",
+                "{'transient': <true>}",
+                "2000",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        m = re.search(r"uint32\s+(\d+)", res.stdout)
+        if m:
+            nid = int(m.group(1))
+            token = f"{time.monotonic_ns()}-{os.getpid()}"
+            try:
+                with open(STATE_FILE, "w", encoding="ascii") as f:
+                    f.write(f"{nid} {token}\n")
+            except OSError:
+                pass
+            # GNOME Shell pauses banner auto-hide while the desktop is idle;
+            # spawn a detached helper to CloseNotification after AUTO_CLOSE_SECONDS.
+            subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "--_auto-close", str(nid), token],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    except Exception:
+        pass
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if len(args) == 3 and args[0] == "--_auto-close":
+        try:
+            close_notification_if_current(int(args[1]), args[2])
+        except ValueError:
+            pass
+        return 0
+
+    cmd = args[0].lower() if args else "toggle"
+
+    if cmd in ("-h", "--help", "help"):
+        print("Usage: j716f-flashlight [toggle|on|off|status] [brightness 1..255]")
+        return 0
+
+    if not os.path.exists(BRIGHTNESS_PATH):
+        print(f"Error: LED sysfs node not found: {BRIGHTNESS_PATH}", file=sys.stderr)
+        return 1
+
+    max_b = read_int(MAX_BRIGHTNESS_PATH, 255)
+    cur = read_int(BRIGHTNESS_PATH, 0)
+
+    if cmd == "status":
+        state = "on" if cur > 0 else "off"
+        print(f"{state} ({cur}/{max_b})")
+        return 0
+
+    target_level = DEFAULT_BRIGHTNESS
+    if len(args) >= 2:
+        try:
+            target_level = max(1, min(int(args[1]), max_b))
+        except ValueError:
+            print(f"Invalid brightness value: {args[1]}", file=sys.stderr)
+            return 2
+
+    if cmd == "toggle":
+        new_val = 0 if cur > 0 else target_level
+    elif cmd == "on":
+        new_val = target_level
+    elif cmd == "off":
+        new_val = 0
+    else:
+        try:
+            new_val = max(0, min(int(cmd), max_b))
+        except ValueError:
+            print(f"Unknown command: {cmd}", file=sys.stderr)
+            return 2
+
+    try:
+        actual = write_brightness(new_val)
+    except PermissionError:
+        print(
+            f"Permission denied writing {BRIGHTNESS_PATH}. Ensure user is in 'video' group.",
+            file=sys.stderr,
+        )
+        return 1
+    except OSError as e:
+        print(f"Failed to set flashlight brightness: {e}", file=sys.stderr)
+        return 1
+
+    if actual > 0:
+        pct = round(actual * 100 / max(1, max_b))
+        print(f"on ({actual}/{max_b})")
+        notify("手电筒已开启", f"后置补光灯亮度 {pct}%（再次点击关闭）", "torch-enabled-symbolic")
+    else:
+        print(f"off (0/{max_b})")
+        notify("手电筒已关闭", "后置补光灯已熄灭", "torch-disabled-symbolic")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

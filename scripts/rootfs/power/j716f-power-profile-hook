@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Sync GNOME power-profiles-daemon (balanced / power-saver) to SM8250-AC CPU & GPU DVFS."""
+
+import glob
+import os
+import subprocess
+import sys
+
+import gi
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib
+
+PROFILES = {
+    "power-saver": {
+        "cpu": {
+            0: 1516800,   # Little cores: 1.52 GHz
+            4: 1708800,   # Big cores: 1.71 GHz (saves huge peak power while staying smooth)
+            7: 1804800,   # Prime core: 1.80 GHz
+        },
+        "gpu_max_hz": 400000000,  # 400 MHz
+    },
+    "balanced": {
+        "cpu": {
+            0: 1804800,   # Little full: 1.80 GHz
+            4: 2419200,   # Big full: 2.42 GHz
+            7: 3187200,   # Prime full SM8250-AC: 3.187 GHz
+        },
+        "gpu_max_hz": 670000000,  # 670 MHz full
+    },
+}
+
+
+def write_sysfs(path: str, val: str) -> None:
+    try:
+        with open(path, "w", encoding="ascii") as f:
+            f.write(val + "\n")
+    except OSError:
+        pass
+
+
+def apply_profile(profile: str) -> None:
+    cfg = PROFILES.get(profile, PROFILES["balanced"])
+    for policy, khz in cfg["cpu"].items():
+        base = f"/sys/devices/system/cpu/cpufreq/policy{policy}"
+        if not os.path.isdir(base):
+            continue
+        try:
+            avail = [int(x) for x in open(f"{base}/scaling_available_frequencies").read().split()]
+            chosen = max([f for f in avail if f <= khz], default=min(avail))
+        except Exception:
+            chosen = khz
+        write_sysfs(f"{base}/scaling_max_freq", str(chosen))
+
+    for gpu_dir in glob.glob("/sys/class/devfreq/*gpu*"):
+        try:
+            avail = [int(x) for x in open(f"{gpu_dir}/available_frequencies").read().split()]
+            chosen = max([f for f in avail if f <= cfg["gpu_max_hz"]], default=min(avail))
+        except Exception:
+            chosen = cfg["gpu_max_hz"]
+        write_sysfs(f"{gpu_dir}/max_freq", str(chosen))
+
+    print(f"Applied J716F DVFS profile: {profile}", flush=True)
+
+
+def main() -> int:
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def read_and_apply():
+        try:
+            res = bus.call_sync(
+                "net.hadess.PowerProfiles",
+                "/net/hadess/PowerProfiles",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant("(ss)", ("net.hadess.PowerProfiles", "ActiveProfile")),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            prof = res.unpack()[0]
+            apply_profile(prof)
+        except Exception as e:
+            print(f"Warning reading initial profile: {e}", file=sys.stderr, flush=True)
+
+    def on_signal(_conn, _sender, _path, _iface, _signal, params):
+        try:
+            _, changed, _ = params.unpack()
+            if "ActiveProfile" in changed:
+                apply_profile(changed["ActiveProfile"])
+        except Exception as e:
+            print(f"Signal error: {e}", file=sys.stderr, flush=True)
+
+    bus.signal_subscribe(
+        "net.hadess.PowerProfiles",
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        "/net/hadess/PowerProfiles",
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_signal,
+    )
+    read_and_apply()
+    GLib.MainLoop().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,195 @@
+Subject: [PATCH 14/15] drm/panel: rm692e6: support dual refresh rate 90 Hz / 60 Hz
+
+Expose both 2560x1600@90Hz (preferred) and 2560x1600@60Hz modes on the
+Lenovo TB-J716F RM692E6 OLED panel using an identical 400101 kHz pixel
+clock (vtotal 1632 at 90 Hz, 2448 at 60 Hz) so the SM8250 DSI0 PLL VCO
+never needs re-locking across refresh switches, while sending the stock
+live_fdt.dts DDIC refresh selection sequence (0xfe 0x40 -> 0xbd 0x05/0x01
+-> 0xfe 0x00) during panel init and mode enable.
+
+diff --git a/drivers/gpu/drm/panel/panel-raydium-rm69380.c b/drivers/gpu/drm/panel/panel-raydium-rm69380.c
+--- a/drivers/gpu/drm/panel/panel-raydium-rm69380.c
++++ b/drivers/gpu/drm/panel/panel-raydium-rm69380.c
+@@ -53,6 +53,7 @@
+ 	unsigned int off_sleep_delay_ms;
+ 	u16 init_brightness;
+ 	bool no_bl_readback;
++	bool dual_refresh;
+ };
+ 
+ struct rm69380_panel {
+@@ -68,6 +69,7 @@
+ 	struct drm_crtc *active_crtc;
+ 	ktime_t enable_time;
+ 	spinlock_t crtc_lock;
++	unsigned int current_vrefresh;
+ };
+ 
+ static inline
+@@ -135,6 +137,47 @@
+ 	return 0;
+ }
+ 
++static unsigned int rm692e6_get_target_vrefresh(struct rm69380_panel *ctx)
++{
++	struct drm_crtc_state *crtc_state;
++	int vref;
++
++	if (!ctx->connector || !ctx->connector->state ||
++	    !ctx->connector->state->crtc ||
++	    !ctx->connector->state->crtc->state)
++		return 90;
++
++	crtc_state = ctx->connector->state->crtc->state;
++	vref = drm_mode_vrefresh(&crtc_state->adjusted_mode);
++	if (vref <= 0)
++		vref = drm_mode_vrefresh(&crtc_state->mode);
++
++	return vref > 0 ? vref : 90;
++}
++
++static int rm692e6_set_refresh_rate(struct rm69380_panel *ctx,
++				    unsigned int vrefresh)
++{
++	struct mipi_dsi_device *dsi = ctx->dsi[0];
++	static const u8 page40[2] = { 0xfe, 0x40 };
++	static const u8 page00[2] = { 0xfe, 0x00 };
++	u8 fps_cmd[2] = { 0xbd, vrefresh <= 65 ? 0x05 : 0x01 };
++	int ret;
++
++	ret = rm692e6_dcs_long_write(dsi, page40, sizeof(page40));
++	if (ret < 0)
++		return ret;
++	ret = rm692e6_dcs_long_write(dsi, fps_cmd, sizeof(fps_cmd));
++	if (ret < 0)
++		return ret;
++	ret = rm692e6_dcs_long_write(dsi, page00, sizeof(page00));
++	if (ret < 0)
++		return ret;
++
++	ctx->current_vrefresh = vrefresh <= 65 ? 60 : 90;
++	return 0;
++}
++
+ static int rm692e6_on(struct rm69380_panel *ctx)
+ {
+ 	struct mipi_dsi_device *dsi = ctx->dsi[0];
+@@ -142,7 +185,7 @@
+ 	static const u8 pre_cmds[][2] = {
+ 		{ 0xfe, 0xa1 }, { 0xb1, 0x04 }, { 0xcd, 0x6b }, { 0xce, 0xbb },
+ 		{ 0xfe, 0xd1 }, { 0xb4, 0x01 }, { 0xfe, 0x40 }, { 0xb2, 0x3f },
+-		{ 0xfe, 0x26 }, { 0xa4, 0x1a }, { 0xfe, 0x00 },
++		{ 0xfe, 0x26 }, { 0xa4, 0x1a },
+ 	};
+ 	u8 ctrl_disp[2] = { MIPI_DCS_WRITE_CONTROL_DISPLAY,
+ 			    rm692e6_dimming ? 0x28 : 0x20 };
+@@ -163,6 +206,11 @@
+ 			return ret;
+ 	}
+ 
++	/* Program target refresh rate (60 Hz: 0xbd=0x05, 90 Hz: 0xbd=0x01) & return to page 0 */
++	ret = rm692e6_set_refresh_rate(ctx, rm692e6_get_target_vrefresh(ctx));
++	if (ret < 0)
++		return ret;
++
+ 	ret = rm692e6_dcs_long_write(dsi, ctrl_disp, sizeof(ctrl_disp));
+ 	if (ret < 0)
+ 		return ret;
+@@ -278,7 +326,44 @@
+ 	.vtotal = 1600 + 20 + 4 + 8,
+ 	.width_mm = 248,
+ 	.height_mm = 155,
+-	.type = DRM_MODE_TYPE_DRIVER,
++	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++};
++
++/*
++ * RM692E6 60 Hz mode keeps the exact same 400101 kHz pixel clock (and 1.200 GHz
++ * DSI0 PLL VCO) by extending VFP from 20 to 836 lines (vtotal 1632 -> 2448,
++ * 2724 * 2448 * 60 == 2724 * 1632 * 90 == 400,101,120 Hz), avoiding any DSI PLL
++ * relock glitches while letting the DDIC switch internally via DCS 0xfe/0xbd.
++ */
++static const struct drm_display_mode rm692e6_modes[] = {
++	{
++		.clock = (2560 + 64 + 24 + 76) * (1600 + 20 + 4 + 8) * 90 / 1000,
++		.hdisplay = 2560,
++		.hsync_start = 2560 + 64,
++		.hsync_end = 2560 + 64 + 24,
++		.htotal = 2560 + 64 + 24 + 76,
++		.vdisplay = 1600,
++		.vsync_start = 1600 + 20,
++		.vsync_end = 1600 + 20 + 4,
++		.vtotal = 1600 + 20 + 4 + 8,
++		.width_mm = 248,
++		.height_mm = 155,
++		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++	},
++	{
++		.clock = (2560 + 64 + 24 + 76) * (1600 + 836 + 4 + 8) * 60 / 1000,
++		.hdisplay = 2560,
++		.hsync_start = 2560 + 64,
++		.hsync_end = 2560 + 64 + 24,
++		.htotal = 2560 + 64 + 24 + 76,
++		.vdisplay = 1600,
++		.vsync_start = 1600 + 836,
++		.vsync_end = 1600 + 836 + 4,
++		.vtotal = 1600 + 836 + 4 + 8,
++		.width_mm = 248,
++		.height_mm = 155,
++		.type = DRM_MODE_TYPE_DRIVER,
++	},
+ };
+ 
+ static int rm69380_enable(struct drm_panel *panel)
+@@ -290,6 +375,15 @@
+ 	if (ctx->connector && ctx->connector->state)
+ 		crtc = ctx->connector->state->crtc;
+ 
++	if (ctx->desc->dual_refresh) {
++		unsigned int target = rm692e6_get_target_vrefresh(ctx) <= 65 ? 60 : 90;
++
++		if (target != ctx->current_vrefresh) {
++			ctx->dsi[0]->mode_flags |= MIPI_DSI_MODE_LPM;
++			rm692e6_set_refresh_rate(ctx, target);
++		}
++	}
++
+ 	spin_lock_irqsave(&ctx->crtc_lock, flags);
+ 	ctx->active_crtc = crtc;
+ 	ctx->enable_time = ktime_get();
+@@ -314,9 +408,26 @@
+ 					struct drm_connector *connector)
+ {
+ 	struct rm69380_panel *ctx = to_rm69380_panel(panel);
++	int i, count = 0;
+ 
+ 	ctx->connector = connector;
+-	return drm_connector_helper_get_modes_fixed(connector, &rm69380_mode);
++	if (!ctx->desc->dual_refresh)
++		return drm_connector_helper_get_modes_fixed(connector, &rm69380_mode);
++
++	for (i = 0; i < ARRAY_SIZE(rm692e6_modes); i++) {
++		struct drm_display_mode *mode;
++
++		mode = drm_mode_duplicate(connector->dev, &rm692e6_modes[i]);
++		if (!mode)
++			continue;
++		drm_mode_set_name(mode);
++		drm_mode_probed_add(connector, mode);
++		count++;
++	}
++
++	connector->display_info.width_mm = rm692e6_modes[0].width_mm;
++	connector->display_info.height_mm = rm692e6_modes[0].height_mm;
++	return count;
+ }
+ 
+ static const struct drm_panel_funcs rm69380_panel_funcs = {
+@@ -442,6 +553,7 @@
+ 	.off_sleep_delay_ms = 100,
+ 	.init_brightness = 1023,
+ 	.no_bl_readback = true,
++	.dual_refresh = true,
+ };
+ 
+ static int rm69380_probe(struct mipi_dsi_device *dsi)

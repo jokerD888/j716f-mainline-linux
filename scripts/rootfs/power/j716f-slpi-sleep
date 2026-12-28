@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Pause iio-sensor-proxy during system suspend (s2idle) so the SM8250 SLPI
+# sensor DSP stops streaming QMI accelerometer/ALS data and enters deep sleep
+# / island mode, then restore it cleanly on resume.
+case "$1" in
+  pre)
+    if systemctl is-active --quiet iio-sensor-proxy.service; then
+      touch /run/j716f-slpi-was-active
+      systemctl stop iio-sensor-proxy.service || true
+    fi
+    ;;
+  post)
+    if [ -f /run/j716f-slpi-was-active ]; then
+      rm -f /run/j716f-slpi-was-active
+      systemctl start --no-block iio-sensor-proxy.service || true
+    fi
+    ;;
+esac

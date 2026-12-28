@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""
+j716f-switch-slot:
+Safe one-click OS switcher & fastboot reboot helper for Lenovo TB-J716F.
+
+Subcommands:
+  status                 Read-only inspection of current UFS LUN4 boot_a/boot_b GPT flags.
+  android [--dry-run]    Atomically flips active slot from b -> a in UFS LUN4 GPT attributes
+                         ONLY (never touches xbl*, abl*, boot_a payload, dtbo*, vbmeta*, or
+                         userdata), preserves boot_b successful=1 for lossless return, verifies
+                         Primary & Backup GPT CRC32 readback, syncs filesystems, and reboots
+                         straight into untouched stock Android.
+  fastboot [--dry-run]   Syncs filesystems and reboots directly into bootloader FastBoot Mode.
+"""
+import os
+import struct
+import subprocess
+import sys
+import time
+import zlib
+
+SECTOR_SIZE = 4096
+MASK_PRIO = 0x3 << 48
+PRIO_HIGH = 0x3 << 48
+PRIO_LOW = 0x2 << 48
+BIT_ACTIVE = 1 << 50
+MASK_RETRY = 0x7 << 51
+BIT_SUCCESSFUL = 1 << 54
+BIT_UNBOOTABLE = 1 << 55
+
+
+def resolve_lun4_disk() -> str:
+    part_link = "/dev/disk/by-partlabel/boot_b"
+    if not os.path.exists(part_link):
+        raise RuntimeError(f"{part_link} not found")
+    part_dev = os.path.realpath(part_link)
+    part_name = os.path.basename(part_dev)
+    sys_part = os.path.realpath(f"/sys/class/block/{part_name}")
+    parent_name = os.path.basename(os.path.dirname(sys_part))
+    disk_dev = f"/dev/{parent_name}"
+    if not os.path.exists(disk_dev):
+        raise RuntimeError(f"Resolved parent disk {disk_dev} does not exist")
+    sec_path = f"/sys/block/{parent_name}/queue/logical_block_size"
+    with open(sec_path, "r", encoding="ascii") as f:
+        sec_sz = int(f.read().strip())
+    if sec_sz != SECTOR_SIZE:
+        raise RuntimeError(
+            f"Unexpected sector size {sec_sz} on {disk_dev} (expected {SECTOR_SIZE})"
+        )
+    return disk_dev
+
+
+def verify_gpt(hdr_bytes: bytes, parts_bytes: bytes, label: str) -> dict:
+    if len(hdr_bytes) < 92:
+        raise RuntimeError(f"{label}: header too short")
+    sig, _rev, hsz, hcrc, _res, cur_lba, bak_lba, _first_lba, _last_lba = (
+        struct.unpack_from("<8sIIIIQQQQ", hdr_bytes, 0)
+    )
+    part_lba, num_parts, part_sz, pcrc = struct.unpack_from("<QIII", hdr_bytes, 72)
+    if sig != b"EFI PART" or hsz != 92 or part_sz != 128 or num_parts < 34:
+        raise RuntimeError(
+            f"{label}: invalid GPT header (sig={sig!r} hsz={hsz} part_sz={part_sz} n={num_parts})"
+        )
+    hz = bytearray(hdr_bytes[:92])
+    struct.pack_into("<I", hz, 16, 0)
+    calc_hcrc = zlib.crc32(hz) & 0xFFFFFFFF
+    calc_pcrc = zlib.crc32(parts_bytes[: num_parts * part_sz]) & 0xFFFFFFFF
+    if hcrc != calc_hcrc:
+        raise RuntimeError(
+            f"{label}: header CRC mismatch (stored=0x{hcrc:08x} calc=0x{calc_hcrc:08x})"
+        )
+    if pcrc != calc_pcrc:
+        raise RuntimeError(
+            f"{label}: partition array CRC mismatch (stored=0x{pcrc:08x} calc=0x{calc_pcrc:08x})"
+        )
+    return {
+        "cur_lba": cur_lba,
+        "bak_lba": bak_lba,
+        "part_lba": part_lba,
+        "num_parts": num_parts,
+        "part_sz": part_sz,
+    }
+
+
+def decode_attr(attr: int) -> str:
+    return (
+        f"0x{attr:016x} (prio={(attr>>48)&3} act={(attr>>50)&1} "
+        f"retry={(attr>>51)&7} succ={(attr>>54)&1} unboot={(attr>>55)&1})"
+    )
+
+
+def load_lun4_gpt(disk: str):
+    with open(disk, "rb") as f:
+        f.seek(1 * SECTOR_SIZE)
+        pri_hdr = bytearray(f.read(SECTOR_SIZE))
+        p_part_lba, p_num, p_sz, _ = struct.unpack_from("<QIII", pri_hdr, 72)
+        arr_bytes = ((p_num * p_sz) + SECTOR_SIZE - 1) // SECTOR_SIZE * SECTOR_SIZE
+        f.seek(p_part_lba * SECTOR_SIZE)
+        pri_parts = bytearray(f.read(arr_bytes))
+        pinfo = verify_gpt(pri_hdr, pri_parts, f"{disk} Primary GPT")
+
+        bak_lba = pinfo["bak_lba"]
+        f.seek(bak_lba * SECTOR_SIZE)
+        bak_hdr = bytearray(f.read(SECTOR_SIZE))
+        b_part_lba = struct.unpack_from("<Q", bak_hdr, 72)[0]
+        f.seek(b_part_lba * SECTOR_SIZE)
+        bak_parts = bytearray(f.read(arr_bytes))
+        binfo = verify_gpt(bak_hdr, bak_parts, f"{disk} Backup GPT")
+
+    if pri_parts[: p_num * p_sz] != bak_parts[: p_num * p_sz]:
+        raise RuntimeError(
+            "Primary and Backup GPT partition arrays differ; refusing to modify"
+        )
+    return pri_hdr, pri_parts, pinfo, bak_hdr, bak_parts, binfo, arr_bytes
+
+
+def iter_ab_entries(parts_buf: bytearray, num_parts: int, part_sz: int):
+    entries = {}
+    for i in range(num_parts):
+        off = i * part_sz
+        if parts_buf[off : off + 16] == b"\x00" * 16:
+            continue
+        name = (
+            parts_buf[off + 56 : off + 128]
+            .decode("utf-16le", errors="ignore")
+            .rstrip("\x00")
+        )
+        attr = struct.unpack_from("<Q", parts_buf, off + 48)[0]
+        entries[name] = (i, attr)
+    return entries
+
+
+def cmd_status() -> int:
+    disk = resolve_lun4_disk()
+    _, pri_parts, pinfo, _, _, _, _ = load_lun4_gpt(disk)
+    entries = iter_ab_entries(pri_parts, pinfo["num_parts"], pinfo["part_sz"])
+    if "boot_a" not in entries or "boot_b" not in entries:
+        raise RuntimeError(f"boot_a/boot_b missing in {disk}")
+    _, attr_a = entries["boot_a"]
+    _, attr_b = entries["boot_b"]
+    active = "a" if (attr_a & BIT_ACTIVE) else ("b" if (attr_b & BIT_ACTIVE) else "unknown")
+    print(f"disk={disk} active_slot={active}")
+    print(f"boot_a={decode_attr(attr_a)}")
+    print(f"boot_b={decode_attr(attr_b)}")
+    return 0
+
+
+def cmd_android(dry_run: bool) -> int:
+    disk = resolve_lun4_disk()
+    pri_hdr, pri_parts, pinfo, bak_hdr, bak_parts, binfo, arr_bytes = load_lun4_gpt(disk)
+    p_num = pinfo["num_parts"]
+    p_sz = pinfo["part_sz"]
+    entries = iter_ab_entries(pri_parts, p_num, p_sz)
+
+    if "boot_a" not in entries or "boot_b" not in entries:
+        raise RuntimeError(f"boot_a/boot_b not found in {disk} GPT")
+
+    if entries["boot_a"][1] & BIT_ACTIVE:
+        print(f"{disk}: slot a is already active; skipping GPT write.")
+        if dry_run:
+            print("Dry-run mode: 0 bytes written, reboot skipped.")
+            return 0
+        os.sync()
+        time.sleep(0.2)
+        res = subprocess.run(["/sbin/reboot"], check=False)
+        return res.returncode
+
+    updates = []
+    for name, (idx, attr) in entries.items():
+        if name.endswith("_a") and (name[:-2] + "_b") in entries:
+            if name == "boot_a":
+                new_attr = (
+                    (attr & ~MASK_PRIO)
+                    | PRIO_HIGH
+                    | BIT_ACTIVE
+                    | MASK_RETRY
+                    | BIT_SUCCESSFUL
+                ) & ~BIT_UNBOOTABLE
+            else:
+                new_attr = (attr | BIT_ACTIVE) & ~BIT_UNBOOTABLE
+                if attr & MASK_PRIO:
+                    new_attr = (new_attr & ~MASK_PRIO) | PRIO_HIGH
+            if new_attr != attr:
+                updates.append((name, idx, attr, new_attr))
+        elif name.endswith("_b") and (name[:-2] + "_a") in entries:
+            if name == "boot_b":
+                # Keep boot_b healthy & successful=1 so returning to Ubuntu is 100% lossless
+                new_attr = (
+                    ((attr & ~MASK_PRIO) | PRIO_LOW | MASK_RETRY | BIT_SUCCESSFUL)
+                    & ~BIT_ACTIVE
+                    & ~BIT_UNBOOTABLE
+                )
+            else:
+                new_attr = attr & ~BIT_ACTIVE
+                if attr & MASK_PRIO:
+                    new_attr = (new_attr & ~MASK_PRIO) | PRIO_LOW
+            if new_attr != attr:
+                updates.append((name, idx, attr, new_attr))
+
+    print(f"{disk}: {len(updates)} LUN4 A/B GPT attribute entries prepared for slot a")
+    for name, _idx, old_a, new_a in updates:
+        if name in ("boot_a", "boot_b", "abl_a", "abl_b", "dtbo_a", "dtbo_b", "cmnlib_a", "cmnlib_b"):
+            print(f"  {name:12s}: {decode_attr(old_a)} -> {decode_attr(new_a)}")
+
+    if dry_run:
+        print("Dry-run mode: 0 bytes written, reboot skipped.")
+        return 0
+
+    for parts_buf, hdr_buf, label in [
+        (pri_parts, pri_hdr, "Patched Primary GPT"),
+        (bak_parts, bak_hdr, "Patched Backup GPT"),
+    ]:
+        for _name, idx, _old_a, new_a in updates:
+            struct.pack_into("<Q", parts_buf, idx * p_sz + 48, new_a)
+        new_pcrc = zlib.crc32(parts_buf[: p_num * p_sz]) & 0xFFFFFFFF
+        struct.pack_into("<I", hdr_buf, 88, new_pcrc)
+        struct.pack_into("<I", hdr_buf, 16, 0)
+        new_hcrc = zlib.crc32(hdr_buf[:92]) & 0xFFFFFFFF
+        struct.pack_into("<I", hdr_buf, 16, new_hcrc)
+        verify_gpt(hdr_buf, parts_buf, label)
+
+    fd = os.open(disk, os.O_RDWR | os.O_SYNC)
+    try:
+        os.pwrite(fd, bytes(pri_parts), pinfo["part_lba"] * SECTOR_SIZE)
+        os.pwrite(fd, bytes(pri_hdr), pinfo["cur_lba"] * SECTOR_SIZE)
+        os.pwrite(fd, bytes(bak_parts), binfo["part_lba"] * SECTOR_SIZE)
+        os.pwrite(fd, bytes(bak_hdr), binfo["cur_lba"] * SECTOR_SIZE)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+    # Strict read-back CRC32 verification before rebooting
+    with open(disk, "rb") as f:
+        f.seek(pinfo["cur_lba"] * SECTOR_SIZE)
+        rb_ph = f.read(SECTOR_SIZE)
+        f.seek(pinfo["part_lba"] * SECTOR_SIZE)
+        rb_pp = f.read(arr_bytes)
+        verify_gpt(rb_ph, rb_pp, "Readback Primary GPT")
+        f.seek(binfo["cur_lba"] * SECTOR_SIZE)
+        rb_bh = f.read(SECTOR_SIZE)
+        f.seek(binfo["part_lba"] * SECTOR_SIZE)
+        rb_bp = f.read(arr_bytes)
+        verify_gpt(rb_bh, rb_bp, "Readback Backup GPT")
+
+    print("UFS LUN4 GPT switched cleanly to slot a (Android). Syncing and rebooting...")
+    os.sync()
+    time.sleep(0.3)
+    res = subprocess.run(["/sbin/reboot"], check=False)
+    return res.returncode
+
+
+def cmd_fastboot(dry_run: bool) -> int:
+    if dry_run:
+        print("Dry-run mode: would sync and execute /sbin/reboot bootloader")
+        return 0
+    print("Syncing filesystems and rebooting into bootloader FastBoot Mode...")
+    os.sync()
+    time.sleep(0.2)
+    res = subprocess.run(["/sbin/reboot", "bootloader"], check=False)
+    return res.returncode
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print("Usage: j716f-switch-slot <status|android|fastboot> [--dry-run]")
+        return 0
+
+    cmd = args[0].lower()
+    dry_run = "--dry-run" in args[1:]
+
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "android":
+        if os.geteuid() != 0 and not dry_run:
+            raise PermissionError("Root privilege required to switch active slot")
+        return cmd_android(dry_run)
+    if cmd == "fastboot":
+        if os.geteuid() != 0 and not dry_run:
+            raise PermissionError("Root privilege required to reboot into fastboot")
+        return cmd_fastboot(dry_run)
+
+    print(f"Unknown command: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

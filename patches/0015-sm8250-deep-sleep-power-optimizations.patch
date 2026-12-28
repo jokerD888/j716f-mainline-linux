@@ -1,0 +1,366 @@
+Subject: [PATCH 15/15] arm64: qcom: sm8250: fix UFS/CAMCC/LPASS/DWC3 deep-sleep blockers
+
+Fix five root-cause power blockers that prevented SM8250 ADSP sleep and
+CXSD/AOSD deep sleep on TB-J716F:
+- drivers/ufs/host/ufs-qcom.c: guard ufs_qcom_enable_lane_clks() with
+  host->is_lane_clks_enabled so repeated resume/clkgate cycles do not leak
+  enable counts on UFS clocks and RPMH_CXO_CLK (bi_tcxo).
+- drivers/clk/qcom/camcc-sm8250.c: enable runtime PM on camcc (matching
+  videocc/dispcc) and enable CAM_CC_GDSC_CLK via qcom_branch_set_clk_en()
+  instead of CLK_IS_CRITICAL so camcc stops holding MMCX=64 and bi_tcxo
+  enabled permanently when cameras are closed.
+- drivers/usb/dwc3/dwc3-qcom-legacy.c: assert QSCRATCH VBUS override only
+  for USB_ROLE_DEVICE (clearing it on USB_ROLE_NONE) so unplugged HS-PHY
+  enters L2 cleanly and DWC3 runtime-suspends.
+- sound/soc/codecs/lpass-{va,tx}-macro.c & drivers/pinctrl/qcom/pinctrl-lpass-lpi*:
+  release LPASS_HW_MACRO and LPASS_HW_DCODEC APR clock votes during
+  runtime/system suspend (and balance va_macro early DMIC clocks) so ADSP
+  can enter sleep/island mode during idle and s2idle.
+
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -355,6 +355,9 @@
+ {
+ 	int err;
+ 
++	if (host->is_lane_clks_enabled)
++		return 0;
++
+ 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
+ 	if (err)
+ 		return err;
+diff --git a/drivers/clk/qcom/camcc-sm8250.c b/drivers/clk/qcom/camcc-sm8250.c
+--- a/drivers/clk/qcom/camcc-sm8250.c
++++ b/drivers/clk/qcom/camcc-sm8250.c
+@@ -7,6 +7,7 @@
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ 
+ #include <dt-bindings/clock/qcom,camcc-sm8250.h>
+@@ -1461,7 +1462,7 @@
+ 				&cam_cc_xo_clk_src.clkr.hw
+ 			},
+ 			.num_parents = 1,
+-			.flags = CLK_IS_CRITICAL | CLK_SET_RATE_PARENT,
++			.flags = CLK_SET_RATE_PARENT,
+ 			.ops = &clk_branch2_ops,
+ 		},
+ 	},
+@@ -2422,10 +2423,21 @@
+ static int cam_cc_sm8250_probe(struct platform_device *pdev)
+ {
+ 	struct regmap *regmap;
++	int ret;
++
++	ret = devm_pm_runtime_enable(&pdev->dev);
++	if (ret)
++		return ret;
++
++	ret = pm_runtime_resume_and_get(&pdev->dev);
++	if (ret)
++		return ret;
+ 
+ 	regmap = qcom_cc_map(pdev, &cam_cc_sm8250_desc);
+-	if (IS_ERR(regmap))
++	if (IS_ERR(regmap)) {
++		pm_runtime_put(&pdev->dev);
+ 		return PTR_ERR(regmap);
++	}
+ 
+ 	clk_lucid_pll_configure(&cam_cc_pll0, regmap, &cam_cc_pll0_config);
+ 	clk_lucid_pll_configure(&cam_cc_pll1, regmap, &cam_cc_pll1_config);
+@@ -2433,7 +2445,14 @@
+ 	clk_lucid_pll_configure(&cam_cc_pll3, regmap, &cam_cc_pll3_config);
+ 	clk_lucid_pll_configure(&cam_cc_pll4, regmap, &cam_cc_pll4_config);
+ 
+-	return qcom_cc_really_probe(&pdev->dev, &cam_cc_sm8250_desc, regmap);
++	/* Keep HW GDSC clock branch enabled without pinning RPMH bi_tcxo in Linux CCF */
++	qcom_branch_set_clk_en(regmap, 0xc16c); /* CAM_CC_GDSC_CLK */
++
++	ret = qcom_cc_really_probe(&pdev->dev, &cam_cc_sm8250_desc, regmap);
++
++	pm_runtime_put(&pdev->dev);
++
++	return ret;
+ }
+ 
+ static struct platform_driver cam_cc_sm8250_driver = {
+diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -921,7 +921,7 @@
+ 
+ 	if (!qcom || !qcom->qscratch_base || qcom->is_suspended)
+ 		return;
+-	dwc3_qcom_vbus_override_enable(qcom, role != USB_ROLE_HOST);
++	dwc3_qcom_vbus_override_enable(qcom, role == USB_ROLE_DEVICE);
+ }
+ 
+ static void dwc3_qcom_legacy_pre_run_stop(struct dwc3 *dwc, bool is_on)
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -271,6 +271,7 @@
+ 	unsigned int micb_voltage;
+ 	unsigned int micb_current;
+ 	bool micb_enabled;
++	bool dmic_early_clk_on;
+ 
+ 	s32 dmic_0_1_clk_cnt;
+ 	s32 dmic_2_3_clk_cnt;
+@@ -904,34 +905,31 @@
+ 		 * programmed rate - capture then delivered data at roughly
+ 		 * 1/8 of the requested 48 kHz.
+ 		 */
+-		ret = clk_prepare_enable(va->mclk);
+-		if (ret) {
+-			dev_err(va->dev, "mclk enable failed %d\n", ret);
+-			return ret;
+-		}
+-		ret = clk_set_rate(va->mclk, 2 * VA_MACRO_MCLK_FREQ);
+-		if (ret)
+-			dev_warn(va->dev, "mclk set_rate failed %d\n", ret);
+-
+-		/*
+-		 * Lenovo J716F: enable the 2x core MCLK as well. It is a
+-		 * distinct LPASS clock ID and stays at enable_count 0 unless
+-		 * something asks for it, and the DMIC clock generators do not
+-		 * run without it.
+-		 */
+-		if (va->mclk2x) {
+-			ret = clk_set_rate(va->mclk2x, 2 * VA_MACRO_MCLK_FREQ);
+-			if (ret)
+-				dev_warn(va->dev,
+-					 "mclk2x set_rate failed %d\n", ret);
+-			ret = clk_prepare_enable(va->mclk2x);
++		if (!va->dmic_early_clk_on) {
++			ret = clk_prepare_enable(va->mclk);
++			if (ret) {
++				dev_err(va->dev, "mclk enable failed %d\n", ret);
++				return ret;
++			}
++			ret = clk_set_rate(va->mclk, 2 * VA_MACRO_MCLK_FREQ);
+ 			if (ret)
+-				dev_err(va->dev,
+-					"mclk2x enable failed %d\n", ret);
+-			else
+-				dev_dbg(va->dev,
+-					 "J716F-VA: mclk2x enabled at %lu Hz\n",
+-					 clk_get_rate(va->mclk2x));
++				dev_warn(va->dev, "mclk set_rate failed %d\n", ret);
++
++			if (va->mclk2x) {
++				ret = clk_set_rate(va->mclk2x, 2 * VA_MACRO_MCLK_FREQ);
++				if (ret)
++					dev_warn(va->dev,
++						 "mclk2x set_rate failed %d\n", ret);
++				ret = clk_prepare_enable(va->mclk2x);
++				if (ret)
++					dev_err(va->dev,
++						"mclk2x enable failed %d\n", ret);
++				else
++					dev_dbg(va->dev,
++						"J716F-VA: mclk2x enabled at %lu Hz\n",
++						clk_get_rate(va->mclk2x));
++			}
++			va->dmic_early_clk_on = true;
+ 		}
+ 
+ 		/*
+@@ -1010,6 +1008,13 @@
+ 	} else {
+ 		regmap_update_bits(va->regmap, dmic_clk_reg,
+ 				   CDC_VA_DMIC_EN_MASK, 0);
++		if (va->dmic_early_clk_on) {
++			va_macro_mclk_enable(va, false);
++			if (va->mclk2x)
++				clk_disable_unprepare(va->mclk2x);
++			clk_disable_unprepare(va->mclk);
++			va->dmic_early_clk_on = false;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -1975,7 +1980,7 @@
+ 	if (va->has_npl_clk) {
+ 		ret = clk_prepare_enable(va->npl);
+ 		if (ret == -ETIMEDOUT)
+-			return -EPROBE_DEFER;
++			ret = -EPROBE_DEFER;
+ 		if (ret)
+ 			goto err_npl;
+ 	}
+@@ -2076,6 +2081,8 @@
+ 		clk_disable_unprepare(va->npl);
+ 
+ 	clk_disable_unprepare(va->mclk);
++	clk_disable_unprepare(va->dcodec);
++	clk_disable_unprepare(va->macro);
+ 
+ 	return 0;
+ }
+@@ -2085,18 +2092,29 @@
+ 	struct va_macro *va = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	ret = clk_prepare_enable(va->macro);
++	if (ret) {
++		dev_err(va->dev, "unable to prepare macro\n");
++		return ret;
++	}
++
++	ret = clk_prepare_enable(va->dcodec);
++	if (ret) {
++		dev_err(va->dev, "unable to prepare dcodec\n");
++		goto err_dcodec;
++	}
++
+ 	ret = clk_prepare_enable(va->mclk);
+ 	if (ret) {
+ 		dev_err(va->dev, "unable to prepare mclk\n");
+-		return ret;
++		goto err_mclk;
+ 	}
+ 
+ 	if (va->has_npl_clk) {
+ 		ret = clk_prepare_enable(va->npl);
+ 		if (ret) {
+-			clk_disable_unprepare(va->mclk);
+ 			dev_err(va->dev, "unable to prepare npl\n");
+-			return ret;
++			goto err_npl;
+ 		}
+ 	}
+ 
+@@ -2104,10 +2122,19 @@
+ 	regcache_sync(va->regmap);
+ 
+ 	return 0;
++
++err_npl:
++	clk_disable_unprepare(va->mclk);
++err_mclk:
++	clk_disable_unprepare(va->dcodec);
++err_dcodec:
++	clk_disable_unprepare(va->macro);
++	return ret;
+ }
+ 
+ 
+ static const struct dev_pm_ops va_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(va_macro_runtime_suspend, va_macro_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2541,6 +2541,8 @@
+ 	clk_disable_unprepare(tx->fsgen);
+ 	clk_disable_unprepare(tx->npl);
+ 	clk_disable_unprepare(tx->mclk);
++	clk_disable_unprepare(tx->dcodec);
++	clk_disable_unprepare(tx->macro);
+ 
+ 	return 0;
+ }
+@@ -2550,10 +2552,22 @@
+ 	struct tx_macro *tx = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	ret = clk_prepare_enable(tx->macro);
++	if (ret) {
++		dev_err(dev, "unable to prepare macro\n");
++		return ret;
++	}
++
++	ret = clk_prepare_enable(tx->dcodec);
++	if (ret) {
++		dev_err(dev, "unable to prepare dcodec\n");
++		goto err_dcodec;
++	}
++
+ 	ret = clk_prepare_enable(tx->mclk);
+ 	if (ret) {
+ 		dev_err(dev, "unable to prepare mclk\n");
+-		return ret;
++		goto err_mclk;
+ 	}
+ 
+ 	ret = clk_prepare_enable(tx->npl);
+@@ -2576,11 +2590,16 @@
+ 	clk_disable_unprepare(tx->npl);
+ err_npl:
+ 	clk_disable_unprepare(tx->mclk);
++err_mclk:
++	clk_disable_unprepare(tx->dcodec);
++err_dcodec:
++	clk_disable_unprepare(tx->macro);
+ 
+ 	return ret;
+ }
+ 
+ static const struct dev_pm_ops tx_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(tx_macro_runtime_suspend, tx_macro_runtime_resume, NULL)
+ };
+ 
+diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
+@@ -107,5 +107,6 @@
+ 
+ int lpi_pinctrl_probe(struct platform_device *pdev);
+ void lpi_pinctrl_remove(struct platform_device *pdev);
++extern const struct dev_pm_ops lpi_pinctrl_pm_ops;
+ 
+ #endif /*__PINCTRL_LPASS_LPI_H__*/
+diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+@@ -10,6 +10,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
+ #include <linux/seq_file.h>
+ 
+ #include <linux/pinctrl/pinconf-generic.h>
+@@ -571,5 +572,22 @@
+ }
+ EXPORT_SYMBOL_GPL(lpi_pinctrl_remove);
+ 
++static int lpi_pinctrl_suspend(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++
++	clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
++	return 0;
++}
++
++static int lpi_pinctrl_resume(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++
++	return clk_bulk_prepare_enable(MAX_LPI_NUM_CLKS, pctrl->clks);
++}
++
++EXPORT_SIMPLE_DEV_PM_OPS(lpi_pinctrl_pm_ops, lpi_pinctrl_suspend, lpi_pinctrl_resume);
++
+ MODULE_DESCRIPTION("QTI LPI GPIO pin control driver");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c
+--- a/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c
+@@ -138,6 +138,7 @@
+ 	.driver = {
+ 		   .name = "qcom-sm8250-lpass-lpi-pinctrl",
+ 		   .of_match_table = lpi_pinctrl_of_match,
++		   .pm = pm_sleep_ptr(&lpi_pinctrl_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,

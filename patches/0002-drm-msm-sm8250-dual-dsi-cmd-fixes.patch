@@ -1,0 +1,109 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h
+index 7b8b7a1c2..dc79deb9f 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h
+@@ -14,7 +14,7 @@ static const struct dpu_caps sm8250_dpu_caps = {
+ 	.has_dim_layer = true,
+ 	.has_idle_pc = true,
+ 	.has_3d_merge = true,
+-	.max_linewidth = 4096,
++	.max_linewidth = 2048,
+ 	.pixel_ram_size = DEFAULT_PIXEL_RAM_SIZE,
+ };
+ 
+@@ -330,7 +330,7 @@ static const struct dpu_perf_cfg sm8250_perf_data = {
+ 	.min_llcc_ib = 0,
+ 	.min_dram_ib = 800000,
+ 	.min_prefill_lines = 35,
+-	.danger_lut_tbl = {0xf, 0xffff, 0x0},
++	.danger_lut_tbl = {0xff, 0xffff, 0x0},
+ 	.safe_lut_tbl = {0xfff0, 0xff00, 0xffff},
+ 	.qos_lut_tbl = {
+ 		{.nentry = ARRAY_SIZE(sc7180_qos_linear),
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+index 0b4d2c6be..93c985ba3 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+@@ -127,7 +127,7 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
+ 	}
+ 
+ 	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, state);
+-	perf->max_per_pipe_ib = perf_cfg->min_dram_ib;
++	perf->max_per_pipe_ib = max(perf_cfg->min_dram_ib, perf_cfg->min_core_ib);
+ 	perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, crtc, state);
+ 	DRM_DEBUG_ATOMIC(
+ 		"crtc=%d clk_rate=%llu core_ib=%u core_ab=%u\n",
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index 1827af24a..622918408 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -405,6 +405,12 @@ int dsi_link_clk_set_rate_6g(struct msm_dsi_host *msm_host)
+ 		return ret;
+ 	}
+ 
++	{
++		long rounded_pclk = clk_round_rate(msm_host->pixel_clk,
++						   msm_host->pixel_clk_rate);
++		if (rounded_pclk > 0)
++			msm_host->pixel_clk_rate = rounded_pclk;
++	}
+ 	ret = clk_set_rate(msm_host->pixel_clk, msm_host->pixel_clk_rate);
+ 	if (ret) {
+ 		pr_err("%s: Failed to set rate pixel clk, %d\n", __func__, ret);
+@@ -894,6 +900,13 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
+ 		data |= DSI_EOT_PACKET_CTRL_TX_EOT_APPEND;
+ 	dsi_write(msm_host, REG_DSI_EOT_PACKET_CTRL, data);
+ 
++	/*
++	 * Extend HS TX timeout resolution/counter from reset default (0x0000ffff,
++	 * ~436 us at 150 MHz byteclk) so full-frame CMD burst transfers (~10.2 ms
++	 * on dual-DSI 2560x1600@90Hz) do not trip HS_TX_TIMEOUT.
++	 */
++	dsi_write(msm_host, REG_DSI_HS_TIMER_CTRL, 0x000fffff);
++
+ 	/* allow only ack-err-status to generate interrupt */
+ 	dsi_write(msm_host, REG_DSI_ERR_INT_MASK0, 0x13ff3fe0);
+ 
+@@ -2156,7 +2169,8 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
+ 	 * mdp clock need to be enabled to receive dsi interrupt
+ 	 */
+ 	pm_runtime_get_sync(&msm_host->pdev->dev);
+-	cfg_hnd->ops->link_clk_set_rate(msm_host);
++	if (!msm_host->power_on)
++		cfg_hnd->ops->link_clk_set_rate(msm_host);
+ 	cfg_hnd->ops->link_clk_enable(msm_host);
+ 
+ 	/* TODO: vote for bus bandwidth */
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+index 32f06edd2..49e5a4cd8 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+@@ -350,6 +350,10 @@ static int dsi_pll_7nm_vco_set_rate(struct clk_hw *hw, unsigned long rate,
+ 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
+ 	struct dsi_pll_config config;
+ 
++	if (pll_7nm->phy->pll_on &&
++	    abs((long)(pll_7nm->vco_current_rate - rate)) < 1000)
++		return 0;
++
+ 	dsi_pll_enable_pll_bias(pll_7nm);
+ 	DBG("DSI PLL%d rate=%lu, parent's=%lu", pll_7nm->phy->id, rate,
+ 	    parent_rate);
+@@ -1096,7 +1100,9 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
+ 	data = DSI_7nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B |
+ 	       DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
+ 	writel(data, base + REG_DSI_7nm_PHY_CMN_CTRL_0);
++	writel(0xc0, phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
+ 	spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
++	ndelay(250);
+ 
+ 	/* Assert PLL core reset */
+ 	writel(0x00, base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
+@@ -1241,6 +1247,7 @@ static void dsi_7nm_phy_disable(struct msm_dsi_phy *phy)
+ 	spin_lock_irqsave(&pll->pll_enable_lock, flags);
+ 	pll->pll_enable_cnt = 0;
+ 	/* Turn off all PHY blocks */
++	writel(0x00, phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
+ 	writel(0x00, base + REG_DSI_7nm_PHY_CMN_CTRL_0);
+ 	spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
+ 

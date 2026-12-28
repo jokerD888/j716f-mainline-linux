@@ -1,0 +1,15 @@
+# Large binaries, dumps, build outputs, and vendor blobs
+backups/
+device-dump/
+firmware/
+logs/
+out/
+tools/platform-tools/
+
+# Editor / OS junk
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+__pycache__/
+*.pyc

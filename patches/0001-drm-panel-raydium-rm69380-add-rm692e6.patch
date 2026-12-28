@@ -1,0 +1,309 @@
+diff --git a/drivers/gpu/drm/panel/panel-raydium-rm69380.c b/drivers/gpu/drm/panel/panel-raydium-rm69380.c
+index 86769cade..09233e6fe 100644
+--- a/drivers/gpu/drm/panel/panel-raydium-rm69380.c
++++ b/drivers/gpu/drm/panel/panel-raydium-rm69380.c
+@@ -2,6 +2,10 @@
+ /*
+  * Generated with linux-mdss-dsi-panel-driver-generator from vendor device tree.
+  * Copyright (c) 2024 David Wronek <david@mainlining.org>
++ *
++ * Extended with Lenovo TB-J716F EDO RM692E6 panel initialization sequence,
++ * optional VDD supply, and optional panel enable GPIO verified against
++ * device live FDT.
+  */
+ 
+ #include <linux/backlight.h>
+@@ -20,11 +24,24 @@
+ #include <drm/drm_panel.h>
+ #include <drm/drm_probe_helper.h>
+ 
++struct rm69380_panel;
++
++struct rm69380_panel_desc {
++	int (*on)(struct rm69380_panel *ctx);
++	unsigned int off_disp_delay_ms;
++	unsigned int off_sleep_delay_ms;
++	u16 init_brightness;
++};
++
+ struct rm69380_panel {
+ 	struct drm_panel panel;
+ 	struct mipi_dsi_device *dsi[2];
+-	struct regulator_bulk_data supplies[2];
++	struct regulator *vddio;
++	struct regulator *vdd;
++	struct regulator *avdd;
+ 	struct gpio_desc *reset_gpio;
++	struct gpio_desc *enable_gpio;
++	const struct rm69380_panel_desc *desc;
+ };
+ 
+ static inline
+@@ -73,6 +90,63 @@ static int rm69380_on(struct rm69380_panel *ctx)
+ 	return dsi_ctx.accum_err;
+ }
+ 
++static int rm692e6_dcs_long_write(struct mipi_dsi_device *dsi, const u8 *buf, size_t len)
++{
++	struct mipi_dsi_msg msg = {
++		.channel = dsi->channel,
++		.type = MIPI_DSI_DCS_LONG_WRITE,
++		.flags = (dsi->mode_flags & MIPI_DSI_MODE_LPM) ? MIPI_DSI_MSG_USE_LPM : 0,
++		.tx_buf = buf,
++		.tx_len = len,
++	};
++	ssize_t ret = dsi->host->ops->transfer(dsi->host, &msg);
++
++	if (ret < 0) {
++		dev_err(&dsi->dev, "sending dcs long data %*ph failed: %zd\n",
++			(int)len, buf, ret);
++		return ret;
++	}
++	return 0;
++}
++
++static int rm692e6_on(struct rm69380_panel *ctx)
++{
++	struct mipi_dsi_device *dsi = ctx->dsi[0];
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
++	static const u8 cmds[][2] = {
++		{ 0xfe, 0xa1 }, { 0xb1, 0x04 }, { 0xcd, 0x6b }, { 0xce, 0xbb },
++		{ 0xfe, 0xd1 }, { 0xb4, 0x01 }, { 0xfe, 0x40 }, { 0xb2, 0x3f },
++		{ 0xfe, 0x26 }, { 0xa4, 0x1a }, { 0xfe, 0x00 },
++		{ MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x28 },
++		{ 0xc2, 0x08 },
++		{ MIPI_DCS_SET_TEAR_ON, MIPI_DSI_DCS_TEAR_MODE_VBLANK },
++	};
++	static const u8 bl_cmd[3] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x07, 0xff };
++	int i, ret;
++
++	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++	if (ctx->dsi[1])
++		ctx->dsi[1]->mode_flags |= MIPI_DSI_MODE_LPM;
++
++	for (i = 0; i < ARRAY_SIZE(cmds); i++) {
++		ret = rm692e6_dcs_long_write(dsi, cmds[i], 2);
++		if (ret < 0)
++			return ret;
++	}
++
++	ret = rm692e6_dcs_long_write(dsi, bl_cmd, sizeof(bl_cmd));
++	if (ret < 0)
++		return ret;
++
++	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 20);
++
++	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 36);
++
++	return dsi_ctx.accum_err;
++}
++
+ static void rm69380_off(struct rm69380_panel *ctx)
+ {
+ 	struct mipi_dsi_device *dsi = ctx->dsi[0];
+@@ -83,9 +157,24 @@ static void rm69380_off(struct rm69380_panel *ctx)
+ 		ctx->dsi[1]->mode_flags &= ~MIPI_DSI_MODE_LPM;
+ 
+ 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+-	mipi_dsi_msleep(&dsi_ctx, 35);
++	mipi_dsi_msleep(&dsi_ctx, ctx->desc->off_disp_delay_ms);
+ 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
+-	mipi_dsi_msleep(&dsi_ctx, 20);
++	mipi_dsi_msleep(&dsi_ctx, ctx->desc->off_sleep_delay_ms);
++}
++
++static void rm69380_power_off(struct rm69380_panel *ctx)
++{
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	if (ctx->enable_gpio)
++		gpiod_set_value_cansleep(ctx->enable_gpio, 0);
++
++	regulator_disable(ctx->avdd);
++	if (ctx->vdd) {
++		usleep_range(2000, 3000);
++		regulator_disable(ctx->vdd);
++		usleep_range(3000, 4000);
++	}
++	regulator_disable(ctx->vddio);
+ }
+ 
+ static int rm69380_prepare(struct drm_panel *panel)
+@@ -93,18 +182,38 @@ static int rm69380_prepare(struct drm_panel *panel)
+ 	struct rm69380_panel *ctx = to_rm69380_panel(panel);
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++	ret = regulator_enable(ctx->vddio);
+ 	if (ret < 0)
+ 		return ret;
++	msleep(20);
+ 
+-	rm69380_reset(ctx);
++	if (ctx->vdd) {
++		ret = regulator_enable(ctx->vdd);
++		if (ret < 0) {
++			regulator_disable(ctx->vddio);
++			return ret;
++		}
++	}
+ 
+-	ret = rm69380_on(ctx);
++	ret = regulator_enable(ctx->avdd);
+ 	if (ret < 0) {
+-		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+-		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++		if (ctx->vdd)
++			regulator_disable(ctx->vdd);
++		regulator_disable(ctx->vddio);
++		return ret;
+ 	}
+ 
++	if (ctx->enable_gpio) {
++		gpiod_set_value_cansleep(ctx->enable_gpio, 1);
++		usleep_range(5000, 6000);
++	}
++
++	rm69380_reset(ctx);
++
++	ret = ctx->desc->on(ctx);
++	if (ret < 0)
++		rm69380_power_off(ctx);
++
+ 	return ret;
+ }
+ 
+@@ -113,19 +222,17 @@ static int rm69380_unprepare(struct drm_panel *panel)
+ 	struct rm69380_panel *ctx = to_rm69380_panel(panel);
+ 
+ 	rm69380_off(ctx);
+-
+-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+-	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++	rm69380_power_off(ctx);
+ 
+ 	return 0;
+ }
+ 
+ static const struct drm_display_mode rm69380_mode = {
+-	.clock = (2560 + 32 + 12 + 38) * (1600 + 20 + 4 + 8) * 90 / 1000,
++	.clock = (2560 + 64 + 24 + 76) * (1600 + 20 + 4 + 8) * 90 / 1000,
+ 	.hdisplay = 2560,
+-	.hsync_start = 2560 + 32,
+-	.hsync_end = 2560 + 32 + 12,
+-	.htotal = 2560 + 32 + 12 + 38,
++	.hsync_start = 2560 + 64,
++	.hsync_end = 2560 + 64 + 24,
++	.htotal = 2560 + 64 + 24 + 76,
+ 	.vdisplay = 1600,
+ 	.vsync_start = 1600 + 20,
+ 	.vsync_end = 1600 + 20 + 4,
+@@ -187,12 +294,12 @@ static const struct backlight_ops rm69380_bl_ops = {
+ };
+ 
+ static struct backlight_device *
+-rm69380_create_backlight(struct mipi_dsi_device *dsi)
++rm69380_create_backlight(struct mipi_dsi_device *dsi, u16 init_brightness)
+ {
+ 	struct device *dev = &dsi->dev;
+ 	const struct backlight_properties props = {
+ 		.type = BACKLIGHT_RAW,
+-		.brightness = 511,
++		.brightness = init_brightness,
+ 		.max_brightness = 2047,
+ 	};
+ 
+@@ -200,6 +307,20 @@ rm69380_create_backlight(struct mipi_dsi_device *dsi)
+ 					      &rm69380_bl_ops, &props);
+ }
+ 
++static const struct rm69380_panel_desc rm69380_desc = {
++	.on = rm69380_on,
++	.off_disp_delay_ms = 35,
++	.off_sleep_delay_ms = 20,
++	.init_brightness = 511,
++};
++
++static const struct rm69380_panel_desc rm692e6_desc = {
++	.on = rm692e6_on,
++	.off_disp_delay_ms = 120,
++	.off_sleep_delay_ms = 100,
++	.init_brightness = 1023,
++};
++
+ static int rm69380_probe(struct mipi_dsi_device *dsi)
+ {
+ 	struct mipi_dsi_host *dsi_sec_host;
+@@ -214,18 +335,39 @@ static int rm69380_probe(struct mipi_dsi_device *dsi)
+ 	if (IS_ERR(ctx))
+ 		return PTR_ERR(ctx);
+ 
+-	ctx->supplies[0].supply = "vddio";
+-	ctx->supplies[1].supply = "avdd";
+-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ctx->supplies),
+-				      ctx->supplies);
+-	if (ret < 0)
+-		return dev_err_probe(dev, ret, "Failed to get regulators\n");
++	ctx->desc = of_device_get_match_data(dev);
++	if (!ctx->desc)
++		ctx->desc = &rm69380_desc;
++
++	ctx->vddio = devm_regulator_get(dev, "vddio");
++	if (IS_ERR(ctx->vddio))
++		return dev_err_probe(dev, PTR_ERR(ctx->vddio),
++				     "Failed to get vddio regulator\n");
++
++	ctx->vdd = devm_regulator_get_optional(dev, "vdd");
++	if (IS_ERR(ctx->vdd)) {
++		if (PTR_ERR(ctx->vdd) == -ENODEV)
++			ctx->vdd = NULL;
++		else
++			return dev_err_probe(dev, PTR_ERR(ctx->vdd),
++					     "Failed to get vdd regulator\n");
++	}
++
++	ctx->avdd = devm_regulator_get(dev, "avdd");
++	if (IS_ERR(ctx->avdd))
++		return dev_err_probe(dev, PTR_ERR(ctx->avdd),
++				     "Failed to get avdd regulator\n");
+ 
+ 	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+ 	if (IS_ERR(ctx->reset_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
+ 				     "Failed to get reset-gpios\n");
+ 
++	ctx->enable_gpio = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_HIGH);
++	if (IS_ERR(ctx->enable_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->enable_gpio),
++				     "Failed to get enable-gpios\n");
++
+ 	dsi_sec = of_graph_get_remote_node(dsi->dev.of_node, 1, -1);
+ 
+ 	if (dsi_sec) {
+@@ -252,7 +394,7 @@ static int rm69380_probe(struct mipi_dsi_device *dsi)
+ 
+ 	ctx->panel.prepare_prev_first = true;
+ 
+-	ctx->panel.backlight = rm69380_create_backlight(dsi);
++	ctx->panel.backlight = rm69380_create_backlight(dsi, ctx->desc->init_brightness);
+ 	if (IS_ERR(ctx->panel.backlight))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
+ 				     "Failed to create backlight\n");
+@@ -289,7 +431,8 @@ static void rm69380_remove(struct mipi_dsi_device *dsi)
+ }
+ 
+ static const struct of_device_id rm69380_of_match[] = {
+-	{ .compatible = "lenovo,j716f-edo-rm69380" },
++	{ .compatible = "lenovo,j716f-edo-rm69380", .data = &rm69380_desc },
++	{ .compatible = "lenovo,j716f-edo-rm692e6", .data = &rm692e6_desc },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, rm69380_of_match);
+@@ -305,5 +448,5 @@ static struct mipi_dsi_driver rm69380_panel_driver = {
+ module_mipi_dsi_driver(rm69380_panel_driver);
+ 
+ MODULE_AUTHOR("David Wronek <david@mainlining.org");
+-MODULE_DESCRIPTION("DRM driver for Raydium RM69380-equipped DSI panels");
++MODULE_DESCRIPTION("DRM driver for Raydium RM69380/RM692E6-equipped DSI panels");
+ MODULE_LICENSE("GPL");

@@ -1,0 +1,10 @@
+# Lenovo Xiaoxin Pad Pro 2021 / Tab P11 Pro Keyboard Pack (I2C-HID 17EF:610B)
+# Maps top-row tablet icons & Korean 한/영 key to native Ubuntu GNOME 46 actions.
+evdev:input:b0018v17EFp610B*
+ KEYBOARD_KEY_c0224=esc                                 # ◁  Back -> Esc (no dedicated Esc key on board)
+ KEYBOARD_KEY_c01a2=leftmeta                            # □  Recents -> Super (GNOME Multitasking Overview)
+ KEYBOARD_KEY_c038d=scale                               # [▫] Window icon -> XF86LaunchA (toggle maximize/restore)
+ KEYBOARD_KEY_c038e=coffee                              # 🔒 Lock -> XF86ScreenSaver (lock screen)
+ KEYBOARD_KEY_c038f=f20                                 # 🎤 Mic -> XF86AudioMicMute (mic mute toggle)
+ KEYBOARD_KEY_c0390=leftmeta                            # 🌐 Globe -> Super/Win (Win+D/V/E/L/Arrows/Overview)
+ KEYBOARD_KEY_700e6=hangeul                             # 한/영 -> Hangul (one-tap CN/EN IME switch)
