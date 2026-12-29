@@ -91,4 +91,11 @@ fi
 ip addr flush dev usb0 2>/dev/null || true
 ip addr add 172.16.42.1/24 dev usb0
 ip link set usb0 up
+
+# Allow DWC3 + USB2/USB3 PHYs to runtime-suspend usb30_prim_gdsc when cable is unplugged
+for udev_p in a6f8800.usb a6f8800.usb/a600000.usb 88e3000.phy 88e8000.phy; do
+  [ -w "/sys/devices/platform/soc@0/$udev_p/power/control" ] && \
+    echo auto > "/sys/devices/platform/soc@0/$udev_p/power/control" 2>/dev/null || true
+done
+
 echo "j716f-usb-gadget: UP usb0=172.16.42.1/24 on $UDC"

@@ -1,0 +1,747 @@
+Subject: [PATCH 17/17] arm64: qcom: sm8250: P9 deep-sleep (PCIe0 D3cold, UFS PHY RPM, DW9768 VCM, Q6AFE)
+
+Fix four remaining kernel blockers preventing SM8250 CXSD/AOSD/DDR LPM
+deep sleep and leaking idle/suspend power on Lenovo TB-J716F:
+- include/linux/pci-pwrctrl.h, drivers/pci/pwrctrl/core.c,
+  drivers/pci/pwrctrl/pci-pwrctrl-pwrseq.c, drivers/pci/controller/dwc/pcie-qcom.c:
+  expose host-scoped power_off/power_on callbacks from pci-pwrctrl so
+  pcie-qcom can transition a pwrctrl-managed endpoint (QCA6390 Wi-Fi)
+  and Root Complex cleanly into D3cold during suspend-to-idle (asserting
+  PERST#, disabling PHY/clocks/regulators/icc_mem, powering off WLAN_EN
+  and QCA6390 PMU LDOs, and marking downstream pci_devs D3cold), then
+  re-powering, re-initializing PARF/SID/RC/iATU/MSI, and re-training the
+  PCIe link in resume_noirq before PCI core restores config space and
+  ath11k cold-boots MHI.
+- drivers/phy/qualcomm/phy-qcom-qmp-ufs.c: enable no-callback runtime PM
+  in qmp_ufs_probe() before devm_phy_create() so 1d87000.phy releases
+  ufs_phy_gdsc whenever 1d84000.ufshc suspends.
+- drivers/media/i2c/dw9768.c: move VCM runtime PM acquire/release from
+  subdev open/close to focus control (val > 0 powers on, val == 0
+  releases with autosuspend, plus safety release when last fd closes) so
+  PipeWire keeping /dev/v4l-subdev25 open does not pin vreg_l7c_2p85 and
+  vreg_l7f_1p8 on 24/7.
+- sound/soc/qcom/qdsp6/q6afe.c: handle APR_BASIC_RSP_RESULT for
+  AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST (0x100f6) cleanly without
+  logging spurious "Unknown cmd 0x100f6" errors.
+- drivers/hid/i2c-hid/i2c-hid-core.c: synchronize wake IRQ and call
+  input_reset_device() on resume so a wake keypress whose key-up report
+  was dropped across I2C_HID_PWR_ON never sticks and auto-repeats into
+  the lock screen password field.
+- drivers/gpu/drm/msm/dsi/phy/dsi_phy.{h,c}: replace pm_clk_add("iface")
+  with explicit clk_prepare_enable()/clk_disable_unprepare() in runtime
+  PM so disp_cc_mdss_ahb_clk drops to prepare_count=0 when display is
+  off, allowing dispcc (af00000.clock-controller) to suspend and release
+  RPMHPD_MMCX (64 -> 0).
+- sound/soc/qcom/sm8250.c: disable Q6AFE MI2S IBIT sysclk (freq=0) in
+  sm8250_snd_shutdown() via refcount so ADSP releases its LPASS clock
+  vote when audio stops and enters hardware power collapse.
+
+diff --git a/include/linux/pci-pwrctrl.h b/include/linux/pci-pwrctrl.h
+--- a/include/linux/pci-pwrctrl.h
++++ b/include/linux/pci-pwrctrl.h
+@@ -6,6 +6,7 @@
+ #ifndef __PCI_PWRCTRL_H__
+ #define __PCI_PWRCTRL_H__
+ 
++#include <linux/list.h>
+ #include <linux/notifier.h>
+ #include <linux/workqueue.h>
+ 
+@@ -38,11 +39,14 @@
+  */
+ struct pci_pwrctrl {
+ 	struct device *dev;
++	int (*power_off)(struct pci_pwrctrl *pwrctrl);
++	int (*power_on)(struct pci_pwrctrl *pwrctrl);
+ 
+ 	/* private: internal use only */
+ 	struct notifier_block nb;
+ 	struct device_link *link;
+ 	struct work_struct work;
++	struct list_head list;
+ };
+ 
+ void pci_pwrctrl_init(struct pci_pwrctrl *pwrctrl, struct device *dev);
+@@ -51,4 +55,25 @@
+ int devm_pci_pwrctrl_device_set_ready(struct device *dev,
+ 				     struct pci_pwrctrl *pwrctrl);
+ 
++#if IS_ENABLED(CONFIG_PCI_PWRCTRL)
++bool pci_pwrctrl_has_host(struct device *host_dev);
++int pci_pwrctrl_power_off_host(struct device *host_dev);
++int pci_pwrctrl_power_on_host(struct device *host_dev);
++#else
++static inline bool pci_pwrctrl_has_host(struct device *host_dev)
++{
++	return false;
++}
++
++static inline int pci_pwrctrl_power_off_host(struct device *host_dev)
++{
++	return 0;
++}
++
++static inline int pci_pwrctrl_power_on_host(struct device *host_dev)
++{
++	return 0;
++}
++#endif
++
+ #endif /* __PCI_PWRCTRL_H__ */
+diff --git a/drivers/pci/pwrctrl/core.c b/drivers/pci/pwrctrl/core.c
+--- a/drivers/pci/pwrctrl/core.c
++++ b/drivers/pci/pwrctrl/core.c
+@@ -6,11 +6,26 @@
+ #include <linux/device.h>
+ #include <linux/export.h>
+ #include <linux/kernel.h>
++#include <linux/mutex.h>
+ #include <linux/pci.h>
+ #include <linux/pci-pwrctrl.h>
+ #include <linux/property.h>
+ #include <linux/slab.h>
+ 
++static DEFINE_MUTEX(pci_pwrctrl_list_lock);
++static LIST_HEAD(pci_pwrctrl_list);
++
++static bool pci_pwrctrl_is_descendant(struct device *dev, struct device *ancestor)
++{
++	struct device *d;
++
++	for (d = dev; d; d = d->parent) {
++		if (d == ancestor)
++			return true;
++	}
++	return false;
++}
++
+ static int pci_pwrctrl_notify(struct notifier_block *nb, unsigned long action,
+ 			      void *data)
+ {
+@@ -57,6 +72,7 @@
+ void pci_pwrctrl_init(struct pci_pwrctrl *pwrctrl, struct device *dev)
+ {
+ 	pwrctrl->dev = dev;
++	INIT_LIST_HEAD(&pwrctrl->list);
+ 	INIT_WORK(&pwrctrl->work, rescan_work_func);
+ }
+ EXPORT_SYMBOL_GPL(pci_pwrctrl_init);
+@@ -87,6 +103,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	mutex_lock(&pci_pwrctrl_list_lock);
++	list_add_tail(&pwrctrl->list, &pci_pwrctrl_list);
++	mutex_unlock(&pci_pwrctrl_list_lock);
++
+ 	schedule_work(&pwrctrl->work);
+ 
+ 	return 0;
+@@ -101,6 +121,10 @@
+  */
+ void pci_pwrctrl_device_unset_ready(struct pci_pwrctrl *pwrctrl)
+ {
++	mutex_lock(&pci_pwrctrl_list_lock);
++	list_del_init(&pwrctrl->list);
++	mutex_unlock(&pci_pwrctrl_list_lock);
++
+ 	cancel_work_sync(&pwrctrl->work);
+ 
+ 	/*
+@@ -145,6 +169,75 @@
+ }
+ EXPORT_SYMBOL_GPL(devm_pci_pwrctrl_device_set_ready);
+ 
++bool pci_pwrctrl_has_host(struct device *host_dev)
++{
++	struct pci_pwrctrl *pwrctrl;
++	bool found = false;
++
++	mutex_lock(&pci_pwrctrl_list_lock);
++	list_for_each_entry(pwrctrl, &pci_pwrctrl_list, list) {
++		if (pwrctrl->power_off && pwrctrl->power_on &&
++		    pci_pwrctrl_is_descendant(pwrctrl->dev, host_dev)) {
++			found = true;
++			break;
++		}
++	}
++	mutex_unlock(&pci_pwrctrl_list_lock);
++
++	return found;
++}
++EXPORT_SYMBOL_GPL(pci_pwrctrl_has_host);
++
++int pci_pwrctrl_power_off_host(struct device *host_dev)
++{
++	struct pci_pwrctrl *pwrctrl;
++	int ret = 0;
++
++	mutex_lock(&pci_pwrctrl_list_lock);
++	list_for_each_entry(pwrctrl, &pci_pwrctrl_list, list) {
++		if (pwrctrl->power_off &&
++		    pci_pwrctrl_is_descendant(pwrctrl->dev, host_dev)) {
++			int err = pwrctrl->power_off(pwrctrl);
++
++			if (err && !ret)
++				ret = err;
++		}
++	}
++	mutex_unlock(&pci_pwrctrl_list_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(pci_pwrctrl_power_off_host);
++
++int pci_pwrctrl_power_on_host(struct device *host_dev)
++{
++	struct pci_pwrctrl *pwrctrl;
++	int ret = 0;
++
++	mutex_lock(&pci_pwrctrl_list_lock);
++	list_for_each_entry(pwrctrl, &pci_pwrctrl_list, list) {
++		if (pwrctrl->power_on &&
++		    pci_pwrctrl_is_descendant(pwrctrl->dev, host_dev)) {
++			ret = pwrctrl->power_on(pwrctrl);
++			if (ret)
++				goto err_rollback;
++		}
++	}
++	mutex_unlock(&pci_pwrctrl_list_lock);
++
++	return 0;
++
++err_rollback:
++	list_for_each_entry_continue_reverse(pwrctrl, &pci_pwrctrl_list, list) {
++		if (pwrctrl->power_off &&
++		    pci_pwrctrl_is_descendant(pwrctrl->dev, host_dev))
++			pwrctrl->power_off(pwrctrl);
++	}
++	mutex_unlock(&pci_pwrctrl_list_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(pci_pwrctrl_power_on_host);
++
+ MODULE_AUTHOR("Bartosz Golaszewski <bartosz.golaszewski@linaro.org>");
+ MODULE_DESCRIPTION("PCI Device Power Control core driver");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/pci/pwrctrl/pci-pwrctrl-pwrseq.c b/drivers/pci/pwrctrl/pci-pwrctrl-pwrseq.c
+--- a/drivers/pci/pwrctrl/pci-pwrctrl-pwrseq.c
++++ b/drivers/pci/pwrctrl/pci-pwrctrl-pwrseq.c
+@@ -16,6 +16,7 @@
+ struct pci_pwrctrl_pwrseq_data {
+ 	struct pci_pwrctrl ctx;
+ 	struct pwrseq_desc *pwrseq;
++	bool powered;
+ };
+ 
+ struct pci_pwrctrl_pwrseq_pdata {
+@@ -52,11 +53,41 @@
+ 	.validate_device = pci_pwrctrl_pwrseq_qcm_wcn_validate_device,
+ };
+ 
+-static void devm_pci_pwrctrl_pwrseq_power_off(void *data)
++static int pci_pwrctrl_pwrseq_power_off(struct pci_pwrctrl *pwrctrl)
+ {
+-	struct pwrseq_desc *pwrseq = data;
++	struct pci_pwrctrl_pwrseq_data *data =
++		container_of(pwrctrl, struct pci_pwrctrl_pwrseq_data, ctx);
+ 
+-	pwrseq_power_off(pwrseq);
++	if (!data->powered)
++		return 0;
++
++	pwrseq_power_off(data->pwrseq);
++	data->powered = false;
++
++	return 0;
++}
++
++static int pci_pwrctrl_pwrseq_power_on(struct pci_pwrctrl *pwrctrl)
++{
++	struct pci_pwrctrl_pwrseq_data *data =
++		container_of(pwrctrl, struct pci_pwrctrl_pwrseq_data, ctx);
++	int ret;
++
++	if (data->powered)
++		return 0;
++
++	ret = pwrseq_power_on(data->pwrseq);
++	if (ret)
++		return ret;
++
++	data->powered = true;
++
++	return 0;
++}
++
++static void devm_pci_pwrctrl_pwrseq_power_off(void *arg)
++{
++	pci_pwrctrl_pwrseq_power_off(&((struct pci_pwrctrl_pwrseq_data *)arg)->ctx);
+ }
+ 
+ static int pci_pwrctrl_pwrseq_probe(struct platform_device *pdev)
+@@ -89,13 +120,16 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+ 				     "Failed to power-on the device\n");
++	data->powered = true;
+ 
+ 	ret = devm_add_action_or_reset(dev, devm_pci_pwrctrl_pwrseq_power_off,
+-				       data->pwrseq);
++				       data);
+ 	if (ret)
+ 		return ret;
+ 
+ 	pci_pwrctrl_init(&data->ctx, dev);
++	data->ctx.power_off = pci_pwrctrl_pwrseq_power_off;
++	data->ctx.power_on = pci_pwrctrl_pwrseq_power_on;
+ 
+ 	ret = devm_pci_pwrctrl_device_set_ready(dev, &data->ctx);
+ 	if (ret)
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -23,6 +23,7 @@
+ #include <linux/of_pci.h>
+ #include <linux/pci.h>
+ #include <linux/pci-ecam.h>
++#include <linux/pci-pwrctrl.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/platform_device.h>
+@@ -277,6 +278,7 @@
+ 	struct dentry *debugfs;
+ 	struct list_head ports;
+ 	bool suspended;
++	bool d3cold;
+ 	bool use_pm_opp;
+ };
+ 
+@@ -1967,21 +1969,48 @@
+ 	return ret;
+ }
+ 
++static int qcom_pcie_ep_may_wakeup(struct pci_dev *pdev, void *data)
++{
++	if (!pci_is_bridge(pdev) && device_may_wakeup(&pdev->dev))
++		*(bool *)data = true;
++	return 0;
++}
++
++static int qcom_pcie_mark_d3cold(struct pci_dev *pdev, void *userdata)
++{
++	pdev->current_state = PCI_D3cold;
++	pdev->skip_bus_pm = false;
++	return 0;
++}
++
+ static int qcom_pcie_suspend_noirq(struct device *dev)
+ {
+ 	struct qcom_pcie *pcie;
++	bool enter_d3cold = false;
+ 	int ret = 0;
+ 
+ 	pcie = dev_get_drvdata(dev);
+ 	if (!pcie)
+ 		return 0;
+ 
++	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++	    dw_pcie_link_up(pcie->pci) &&
++	    pci_pwrctrl_has_host(dev)) {
++		bool ep_wakeup = false;
++
++		if (pcie->pci->pp.bridge && pcie->pci->pp.bridge->bus)
++			pci_walk_bus(pcie->pci->pp.bridge->bus,
++				     qcom_pcie_ep_may_wakeup, &ep_wakeup);
++		enter_d3cold = !ep_wakeup;
++	}
++
+ 	/*
+ 	 * Set minimum bandwidth required to keep data path functional during
+-	 * suspend.
++	 * suspend, or release it completely when entering D3cold.
+ 	 */
+ 	if (pcie->icc_mem) {
+-		ret = icc_set_bw(pcie->icc_mem, 0, kBps_to_icc(1));
++		ret = icc_set_bw(pcie->icc_mem, 0,
++				 enter_d3cold ? 0 : kBps_to_icc(1));
+ 		if (ret) {
+ 			dev_err(dev,
+ 				"Failed to set bandwidth for PCIe-MEM interconnect path: %d\n",
+@@ -1988,5 +2018,7 @@
+ 			return ret;
+ 		}
++		if (enter_d3cold)
++			icc_disable(pcie->icc_mem);
+ 	}
+ 
+ 	/*
+@@ -2005,7 +2037,19 @@
+ 	 * powerdown state. This will affect the lifetime of the storage devices
+ 	 * like NVMe.
+ 	 */
+-	if (!dw_pcie_link_up(pcie->pci)) {
++	if (enter_d3cold) {
++		qcom_pcie_host_deinit(&pcie->pci->pp);
++		ret = pci_pwrctrl_power_off_host(dev);
++		if (ret)
++			dev_warn(dev, "Failed to power off PCIe pwrctrl device: %d\n",
++				 ret);
++		if (pcie->pci->pp.bridge && pcie->pci->pp.bridge->bus)
++			pci_walk_bus(pcie->pci->pp.bridge->bus,
++				     qcom_pcie_mark_d3cold, NULL);
++		pcie->suspended = true;
++		pcie->d3cold = true;
++		ret = 0;
++	} else if (!dw_pcie_link_up(pcie->pci)) {
+ 		qcom_pcie_host_deinit(&pcie->pci->pp);
+ 		pcie->suspended = true;
+ 	}
+@@ -2044,7 +2088,43 @@
+ 		}
+ 	}
+ 
+-	if (pcie->suspended) {
++	if (pcie->d3cold) {
++		if (pcie->icc_mem) {
++			ret = icc_enable(pcie->icc_mem);
++			if (ret) {
++				dev_err(dev,
++					"Failed to enable PCIe-MEM interconnect path: %d\n",
++					ret);
++				return ret;
++			}
++		}
++
++		ret = pci_pwrctrl_power_on_host(dev);
++		if (ret) {
++			dev_err(dev, "Failed to power on PCIe pwrctrl device: %d\n",
++				ret);
++			return ret;
++		}
++
++		ret = qcom_pcie_host_init(&pcie->pci->pp);
++		if (ret) {
++			pci_pwrctrl_power_off_host(dev);
++			return ret;
++		}
++
++		ret = dw_pcie_setup_rc(&pcie->pci->pp);
++		if (ret)
++			dev_err(dev, "Failed to setup RC on D3cold resume: %d\n", ret);
++
++		ret = dw_pcie_start_link(pcie->pci);
++		if (ret)
++			dev_err(dev, "Failed to start link on D3cold resume: %d\n", ret);
++		else if (dw_pcie_wait_for_link(pcie->pci))
++			dev_warn(dev, "PCIe link failed to train on D3cold resume\n");
++
++		pcie->suspended = false;
++		pcie->d3cold = false;
++	} else if (pcie->suspended) {
+ 		ret = qcom_pcie_host_init(&pcie->pci->pp);
+ 		if (ret)
+ 			return ret;
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c b/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
+@@ -16,6 +16,7 @@
+ #include <linux/of_address.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/slab.h>
+@@ -2144,6 +2145,11 @@
+ 	if (ret)
+ 		goto err_node_put;
+ 
++	pm_runtime_no_callbacks(dev);
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		goto err_node_put;
++
+ 	qmp->phy = devm_phy_create(dev, np, &qcom_qmp_ufs_phy_ops);
+ 	if (IS_ERR(qmp->phy)) {
+ 		ret = PTR_ERR(qmp->phy);
+diff --git a/drivers/media/i2c/dw9768.c b/drivers/media/i2c/dw9768.c
+--- a/drivers/media/i2c/dw9768.c
++++ b/drivers/media/i2c/dw9768.c
+@@ -108,6 +108,8 @@
+ 	u32 aac_timing;
+ 	u32 clock_presc;
+ 	u32 move_delay_us;
++	unsigned int open_count;
++	bool powered;
+ };
+ 
+ static inline struct dw9768 *sd_to_dw9768(struct v4l2_subdev *subdev)
+@@ -356,25 +358,60 @@
+ {
+ 	struct dw9768 *dw9768 = container_of(ctrl->handler,
+ 					     struct dw9768, ctrls);
++	struct device *dev = dw9768->sd.dev;
++	int ret;
+ 
+-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
+-		return dw9768_set_dac(dw9768, ctrl->val);
++	if (ctrl->id != V4L2_CID_FOCUS_ABSOLUTE)
++		return 0;
+ 
+-	return 0;
++	if (ctrl->val > 0) {
++		if (!dw9768->powered) {
++			ret = pm_runtime_resume_and_get(dev);
++			if (ret < 0)
++				return ret;
++			dw9768->powered = true;
++		}
++		return dw9768_set_dac(dw9768, ctrl->val);
++	}
++
++	if (!dw9768->powered)
++		return 0;
++
++	ret = dw9768_set_dac(dw9768, 0);
++	dw9768->powered = false;
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++	return ret;
+ }
+ 
+ static const struct v4l2_ctrl_ops dw9768_ctrl_ops = {
+ 	.s_ctrl = dw9768_set_ctrl,
+ };
+ 
+ static int dw9768_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
+-	return pm_runtime_resume_and_get(sd->dev);
++	struct dw9768 *dw9768 = sd_to_dw9768(sd);
++
++	v4l2_ctrl_lock(dw9768->focus);
++	dw9768->open_count++;
++	v4l2_ctrl_unlock(dw9768->focus);
++
++	return 0;
+ }
+ 
+ static int dw9768_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
+-	pm_runtime_put_autosuspend(sd->dev);
++	struct dw9768 *dw9768 = sd_to_dw9768(sd);
++
++	v4l2_ctrl_lock(dw9768->focus);
++	if (dw9768->open_count)
++		dw9768->open_count--;
++	if (dw9768->open_count == 0 && dw9768->powered) {
++		dw9768->powered = false;
++		pm_runtime_mark_last_busy(sd->dev);
++		pm_runtime_put_autosuspend(sd->dev);
++	}
++	v4l2_ctrl_unlock(dw9768->focus);
+ 
+ 	return 0;
+ }
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -984,6 +984,7 @@
+ 		case AFE_PORT_CMD_DEVICE_STOP:
+ 		case AFE_PORT_CMD_DEVICE_START:
+ 		case AFE_SVC_CMD_SET_PARAM:
++		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
+ 		case 0x000100FA: /* AFE_PORT_CMD_SET_PARAM_V3 (vendor) */
+ 			port = q6afe_find_port(afe, hdr->token);
+ 			if (port) {
+diff --git a/drivers/hid/i2c-hid/i2c-hid-core.c b/drivers/hid/i2c-hid/i2c-hid-core.c
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -1043,7 +1043,8 @@
+ static int i2c_hid_core_resume(struct i2c_hid *ihid)
+ {
+ 	struct i2c_client *client = ihid->client;
+ 	struct hid_device *hid = ihid->hid;
++	struct hid_input *hidinput;
+ 	int ret;
+ 
+ 	if (!device_may_wakeup(&client->dev))
+@@ -1079,6 +1080,16 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Release any key latched during suspend wakeup before userspace thaws
++	 * so a lost key-up across I2C_HID_PWR_ON cannot trigger auto-repeat.
++	 */
++	synchronize_irq(client->irq);
++	list_for_each_entry(hidinput, &hid->inputs, list) {
++		if (hidinput->input)
++			input_reset_device(hidinput->input);
++	}
++
+ 	return hid_driver_reset_resume(hid);
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
+@@ -104,6 +104,7 @@
+ 	phys_addr_t lane_size;
+ 	int id;
+ 
++	struct clk *ahb_clk;
+ 	struct regulator_bulk_data *supplies;
+ 
+ 	struct msm_dsi_dphy_timing timing;
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+@@ -3,9 +3,9 @@
+  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/clk.h>
+ #include <linux/clk-provider.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ #include <dt-bindings/phy/phy.h>
+ 
+@@ -682,20 +682,22 @@
+ 	ret = devm_pm_runtime_enable(dev);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_pm_clk_create(dev);
+-	if (ret)
+-		return ret;
+-
+-	ret = pm_clk_add(dev, "iface");
+-	if (ret < 0)
+-		return dev_err_probe(dev, ret, "Unable to get iface clk\n");
++	phy->ahb_clk = devm_clk_get(dev, "iface");
++	if (IS_ERR(phy->ahb_clk))
++		return dev_err_probe(dev, PTR_ERR(phy->ahb_clk),
++				     "Unable to get iface clk\n");
+ 
+ 	if (phy->cfg->ops.pll_init) {
++		ret = pm_runtime_resume_and_get(dev);
++		if (ret)
++			return ret;
++
+ 		ret = phy->cfg->ops.pll_init(phy);
++		pm_runtime_put(dev);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret,
+ 					     "PLL init failed; need separate clk driver\n");
+ 	}
+ 
+ 	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
+@@ -707,8 +710,24 @@
+ 	return 0;
+ }
+ 
++static int dsi_phy_runtime_suspend(struct device *dev)
++{
++	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
++
++	clk_disable_unprepare(phy->ahb_clk);
++	return 0;
++}
++
++static int dsi_phy_runtime_resume(struct device *dev)
++{
++	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
++
++	return clk_prepare_enable(phy->ahb_clk);
++}
++
+ static const struct dev_pm_ops dsi_phy_pm_ops = {
+-	SET_RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
++	RUNTIME_PM_OPS(dsi_phy_runtime_suspend, dsi_phy_runtime_resume, NULL)
+ };
+ 
+ static struct platform_driver dsi_phy_platform_driver = {
+diff --git a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -34,6 +34,7 @@
+ 	struct gpio_desc *dmic_en_gpio;
+ 	struct gpio_desc *dmic_sel_gpio;
+ 	int dmic_en_state;
++	atomic_t pri_mi2s_clk_cnt;
+ };
+ 
+ static void sm8250_set_dmic_rails(struct sm8250_snd_data *data, int on)
+@@ -150,21 +151,35 @@
+ 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+ 		ret = snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, bclk, SNDRV_PCM_STREAM_PLAYBACK);
+ 		if (ret) return ret;
++		atomic_inc(&data->pri_mi2s_clk_cnt);
+ 		ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
+-		if (ret) return ret;
++		if (ret) {
++			if (atomic_dec_and_test(&data->pri_mi2s_clk_cnt))
++				snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, 0, SNDRV_PCM_STREAM_PLAYBACK);
++			return ret;
++		}
+ 		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+ 			if (strstr(codec_dai->name, "cs35l41")) {
+ 				ret = snd_soc_dai_set_sysclk(codec_dai, CS35L41_CLKID_SCLK, bclk, SND_SOC_CLOCK_IN);
+-				if (ret) return ret;
++				if (ret) {
++					if (atomic_dec_and_test(&data->pri_mi2s_clk_cnt))
++						snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, 0, SNDRV_PCM_STREAM_PLAYBACK);
++					return ret;
++				}
+ 			}
+ 			ret = snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+-			if (ret) return ret;
++			if (ret) {
++				if (atomic_dec_and_test(&data->pri_mi2s_clk_cnt))
++					snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, 0, SNDRV_PCM_STREAM_PLAYBACK);
++				return ret;
++			}
+ 		}
+ 		break;
+ 	}
+ 	case PRIMARY_MI2S_TX:
+ 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+-		snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, MI2S_BCLK_RATE, SNDRV_PCM_STREAM_CAPTURE);
++		if (!snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, MI2S_BCLK_RATE, SNDRV_PCM_STREAM_CAPTURE))
++			atomic_inc(&data->pri_mi2s_clk_cnt);
+ 		snd_soc_dai_set_fmt(cpu_dai, fmt);
+ 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+ 		break;
+@@ -218,5 +233,28 @@
+ 	if ((data->dmic_en_gpio || data->dmic_sel_gpio) &&
+ 	    (cpu_dai->id == TX_CODEC_DMA_TX_3 || cpu_dai->id == VA_CODEC_DMA_TX_0))
+ 		sm8250_set_dmic_rails(data, 0);
++
++	switch (cpu_dai->id) {
++	case PRIMARY_MI2S_RX:
++		if (atomic_dec_and_test(&data->pri_mi2s_clk_cnt))
++			snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT,
++					       0, SNDRV_PCM_STREAM_PLAYBACK);
++		break;
++	case PRIMARY_MI2S_TX:
++		if (atomic_dec_and_test(&data->pri_mi2s_clk_cnt))
++			snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT,
++					       0, SNDRV_PCM_STREAM_CAPTURE);
++		break;
++	case SECONDARY_MI2S_RX:
++		snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT,
++				       0, SNDRV_PCM_STREAM_PLAYBACK);
++		break;
++	case TERTIARY_MI2S_RX:
++		snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT,
++				       0, SNDRV_PCM_STREAM_PLAYBACK);
++		break;
++	default:
++		break;
++	}
+ 	qcom_snd_sdw_shutdown(substream);
+ }
+

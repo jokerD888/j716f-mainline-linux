@@ -22,7 +22,7 @@ for f in "$KERNEL" "$RAMDISK" "$DTB" "$STOCK_BOOT"; do
   fi
 done
 
-CMDLINE="console=tty0 fbcon=font:TER16x32 msm.dpu_use_virtual_planes=1 clk_ignore_unused pd_ignore_unused loglevel=7 ignore_loglevel panic=5"
+CMDLINE="console=tty0 fbcon=font:TER16x32 msm.dpu_use_virtual_planes=1 fw_devlink.sync_state=timeout loglevel=7 panic=5"
 
 echo "=== Packing P1 Android Boot Image (v2-shim) -> $OUT_IMG ==="
 bash "$REPO_WIN/tools/dtb-shim/build-shim.sh"

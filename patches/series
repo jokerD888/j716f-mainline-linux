@@ -14,3 +14,4 @@
 0014-drm-panel-rm692e6-dual-refresh-60hz-90hz.patch
 0015-sm8250-deep-sleep-power-optimizations.patch
 0016-sm8250-p8-audit-es7210-lpass-dwc3-typec.patch
+0017-sm8250-p9-deep-sleep-cxsd-pcie-dw9768.patch

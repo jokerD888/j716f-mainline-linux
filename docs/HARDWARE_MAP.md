@@ -312,3 +312,19 @@ os_patch_level = 2023-12
    - DTS 禁用生产无用 `uart12`（释放 `cx` genpd）并补齐 PM8009 `vdd-l1/l3/l4` 父级稳压器；Kconfig 裁剪 `SATA/ATA`、`CORESIGHT`、`MEMTEST`、`CROS_PCHG`、`VIDEO_QCOM_IRIS`、`BATTERY_QCOM_BATTMGR` 并启用 `ufw/nftables` 模块，`boot-p8.img` 缩至 **`38.01 MiB`**。
 2. **原生控制中心、安全加固与统一安装链**：
    - `scripts/install-rootfs-overlays.sh` + `scripts/sync-rootfs.ps1` 统一管理全部 `scripts/rootfs/` 覆盖件（含 `controlCenter.js`/`telemetry.js` 顶栏网速与控制中心、`j716f-switch-slot`、`00-j716f-hidpi` 5 分钟息屏、`10-j716f-journald.conf` 50 MB 日志限容与 `10-j716f-ssh.conf` 仅公钥认证）。
+
+### 4.13 P9 待机深睡全链路大修与唤醒防连击（`patches/0017`, `out/known-good/p9-deep-sleep-boot.img`）
+
+1. **内核深睡与体验补丁（`patches/0017-sm8250-p9-deep-sleep-cxsd-pcie-dw9768.patch`）**：
+   - **PCIe0 + QCA6390 D3cold（`pcie-qcom.c`, `pci-pwrctrl*`）**：休眠期完整断电 `pcie_0_gdsc` 与 QCA6390 PMU 供电轨，唤醒 `0.7–0.9s` 无损重建 PCIe Gen2 x1 链路与 Wi-Fi 6 连接；
+   - **UFS PHY Runtime PM（`phy-qcom-qmp-ufs.c`）**：释放闲置 `ufs_phy_gdsc` / `ufs_card_gdsc`（均 `off-0`）；
+   - **后摄对焦马达按需供电（`dw9768.c`）**：启用 autosuspend，非拍照期间 `suspended (active_ms=0)` 彻底关闭 `vreg_l7c/l7f`；
+   - **DSI PHY `MMCX=64` 泄漏修复（`dsi_phy.{h,c}`）**：允许 `af00000.clock-controller` 息屏后挂起，`MMCX` 归零 `off-0`；
+   - **SM8250 ADSP `PRI_MI2S_IBIT` 泄漏修复（`sound/soc/qcom/sm8250.c`）与 Q6AFE `0x100f6` 处理（`q6afe.c`）**：消除 ADSP 常驻时钟投票（实现 ADSP 100% 连续深睡）并清零 `Unknown cmd 0x100f6` 日志报错；
+   - **I2C-HID 唤醒按键防连击（`i2c-hid-core.c`）**：根治空格唤醒锁屏时向密码框灌入连续空格的问题。
+2. **DTS / 启动参数 / 休眠钩子联动**：
+   - `dts/sm8250-lenovo-j716f.dts` 将 `cpu0..cpu7` 的 DDR 互连覆写为 `QCOM_ICC_TAG_ACTIVE_ONLY`，`pack-boot-p1.sh` 追加 `fw_devlink.sync_state=timeout`（61 项 `state_synced` 全部为 `1`，`devices_deferred=0`），休眠期 DDR 100% 降至 `300 MHz`；
+   - `j716f-slpi-sleep`、`99-j716f-power.rules` 与 `j716f-usb-gadget.sh` 联动实现 SLPI 100% 连续深睡、空闲蓝牙软阻断以释放 `998000.serial` (`CX`/`QUP0`)、合盖禁键盘误唤醒及拔线 USB3 + 双 PHY 自动 `suspended`（`usb30_prim_gdsc=off-0`）。
+3. **实机验证与 `CXSD/AOSD` 硅级排障记录**：
+   - **5.80 小时（`20,882 s`）真实拔线长待机实测**：电量 `86% → 82%`（`6,573 → 6,256 mAh`, `-317 mAh`），平均电流由优化前 **`-115 mA`（`~0.49 W`）** 降至 **`-54.6 mA`（`0.227 W`，降幅 53%）**，折合 8h 约 `5.8%` / 9h 约 `6.5%` / 满电理论待机 **`~5.7 天`**；全程 **`0` 次中途误唤醒**（`SUSPEND_FAIL=0`），ADSP 深睡率 **`100.0%`**（`+20,882 s`）、SLPI 深睡率 **`99.95%`**（`+20,845 s`）、DDR `300 MHz` 驻留 **`99.9%`**（`+20,839 s`）、PCIe0 D3cold 仅 `0.84 s` 恢复、`WARNINGS=0`；
+   - 经临时诊断探针证实 Linux APPS DRV-2 侧已 100% 干净（8 核进入 `0x4100c244`、`SLEEP TCS2` 全零投票、全 29 个未触达 BCM 与 3 个 ARC 清零、`disp_rsc` 全空、`ADSP`/`SLPI` 离线实测、`AOSS QMP` `prevent_*=0`），`qcom_stats/{cxsd,aosd,ddr}` 仍为 `0` 属闭源 AOP/TZ 对主线未接管专有子系统（如 `IPA`/`SPSS`/`sde_rsc`）的硬件门控约束。

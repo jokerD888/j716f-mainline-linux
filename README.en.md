@@ -45,13 +45,13 @@ Not Termux, proot, chroot, container, or remote desktop: the mainline Linux kern
 
 ## Highlights
 
-- **Pure Mainline Bare-Metal Linux**: Built on upstream **Linux `v6.18.71` LTS** with 16 clean topical patchsets and a full board DTS (`sm8250-lenovo-j716f.dts`), unlocking all 8 Kryo 585 cores up to **3.1872 GHz** (`SM8250-AC` Prime OPP).
+- **Pure Mainline Bare-Metal Linux**: Built on upstream **Linux `v6.18.71` LTS** with 17 clean topical patchsets and a full board DTS (`sm8250-lenovo-j716f.dts`), unlocking all 8 Kryo 585 cores up to **3.1872 GHz** (`SM8250-AC` Prime OPP).
 - **2.5K OLED Dual Refresh Rate (`90 Hz ↔ 60 Hz`) + Adreno 650 GPU**: Native dual-DSI command-mode `2560×1600` OLED with live `90 Hz / 60 Hz` switching at a single locked `1.200 GHz` DSI0 PLL VCO (zero relock flicker), 10-bit `XR30` + UBWC scanout, and Mesa Freedreno (**OpenGL 4.6 / GLES 3.2**) + Turnip (**Vulkan 1.3**, `glmark2-wayland = 1232`).
 - **Custom Adreno 650 Zero-Copy GPU Compute ISP for Native Cameras**: Rear 13MP `OV13B10` (with `DW9763` center-weighted VCM autofocus + per-unit `AT24` calibration EEPROM) and Front 8MP `S5K4H7` run at full **30 fps** via a custom GLES 3.2 Compute zero-copy DMA-BUF ISP inside `libcamera` (factory Chromatix 6-CCT CCM, 17×13×4 LSC, motion-gated 3DNR), transparently powering stock Ubuntu GNOME Snapshot photos & `12 Mbps` WebM recording, plus the rear LED flashlight.
 - **Quad-Speaker Acoustic DSP + Dual-Mic WebRTC AEC**: ADSP + 4× Cirrus Logic `CS35L41` amplifiers loading per-cavity protection firmware (`prot1..4.bin`), paired with PipeWire 5-band acoustic EQ and dual-MEMS-mic WebRTC noise suppression & acoustic echo cancellation (with clean top-bar idle indicator filtering).
 - **True 2-in-1 Laptop Experience**: Original Lenovo magnetic keyboard (`17EF:610B` custom `hwdb` layout), Elan multitouch touchpad (`04F3:3164`), Goodix `GT738x` 10-finger touch & MPP stylus, **ROHM Hall magnetic lid sensor** (`GPIO 121` close-to-sleep / open-to-wake), and SLPI 4-sensor stack (`bmi220` auto-rotate, `ltr308` ALS, `tmf8801` ToF, compass).
 - **Full Connectivity & Hardware Video**: QCA6390 Wi-Fi 6 with **PCIe ASPM L1.1 / L1.2** supersave, Bluetooth 5.2, built-in **TCP `BBR + FQ`**, USB 3.0 SuperSpeed OTG/PD, USB-C **DisplayPort Alt Mode**, and Qualcomm **Venus IRIS2** 1080p60 H.264/HEVC/VP9 hardware decode & encode.
-- **Tuned for 6 GiB RAM, Fast Boot & Hardened Security**: **`4.0 GiB`** available RAM on full GNOME Wayland desktop (`1.4 GiB` used, **`8.25 s`** boot, **`5.3 GiB`** disk footprint) + `4.5 GiB zstd` ZRAM + `earlyoom`; real CPU/GPU DVFS power profiles; key-only SSH + dual-stack IPv4/IPv6 `ufw`; **`1.41 W`** dark desktop idle, **`1.83 W`** 1080p60 HW video playback, and **`~0.38 W`** `s2idle` standby.
+- **Tuned for 6 GiB RAM, Fast Boot & Hardened Security**: **`4.0 GiB`** available RAM on full GNOME Wayland desktop (`1.4 GiB` used, **`8.25 s`** boot, **`5.3 GiB`** disk footprint) + `4.5 GiB zstd` ZRAM + `earlyoom`; real CPU/GPU DVFS power profiles; key-only SSH + dual-stack IPv4/IPv6 `ufw`; **`1.41 W`** dark desktop idle, **`1.83 W`** 1080p60 HW video playback, and **`0.227 W` (`-54.6 mA`)** unplugged `s2idle` standby (verified over 5.8h: `4%` / `0.72%/h`, `~5.8%` per 8h night, `~5.7 days` full standby, cut by 53%).
 - **macOS-Inspired Top-Bar Net Speed & Control Center**: Live upload/download speed monitor pill right in the GNOME top bar (auto-pauses on screen blank/lock for zero idle wakeups); click to open the native GNOME 46 Control Center with live Cairo sparklines for 3-cluster CPU and Wi-Fi throughput, RAM/zRAM breakdown, `bq27541` battery health/cycles/wattage/thermals, Adreno 650 GPU & display stats, 5 circular hardware quick toggles (Auto-Rotate, Keep Awake, live `90 Hz ↔ 60 Hz`, Flashlight, Touchpad Natural Scroll), and inline-confirmed **one-click Reboot to Android / Fastboot**.
 - **100% Open Source & Reproducible**: Every kernel patch, DTS, bare-metal ARM64 boot shim, GPU ISP patch, rootfs script, and hardware map is tracked cleanly in Git — with zero proprietary firmware blobs redistributed.
 
@@ -74,8 +74,8 @@ Not Termux, proot, chroot, container, or remote desktop: the mainline Linux kern
 | **Camera** | Rear 13MP & Front 8MP + Flash | ✅ | `OV13B10` + `DW9763` VCM AF + `AT24` OTP + `S5K4H7`, Adreno 650 zero-copy GPU ISP 30fps, stock GNOME Snapshot `12 Mbps` WebM, `PM8150L` flashlight |
 | **Media** | Venus Video Codec | ✅ | IRIS2 1080p60 H.264/HEVC/VP9 HW decode & H.264 HW encode (GStreamer & FFmpeg, EOS SFR crash fixed) |
 | **Network** | Wi-Fi 6, BT 5.2 & BBR | ✅ | QCA6390 Wi-Fi 6 (PCIe **ASPM L1.1/L1.2** supersave) + BT 5.2, built-in **TCP `BBR + FQ`**, wireless mDNS SSH |
-| **Power** | Battery, Thermal & `s2idle` | ✅ | `bq27541` fuel gauge, 29 thermal zones, power profiles DVFS, `SLPI_ISLAND` 95% sleep, `APSS cluster_sleep_0`, DDR `547 MHz` (`~0.38 W` sleep) |
-| **Power** | SoC `CXSD / AOSD` | 🟡 | Upstream `pcie-qcom` keeps QCA6390 L1.2 aux clock & ADSP APR active during `s2idle` (`cxsd/aosd = 0`) |
+| **Power** | Battery, Thermal & `s2idle` | ✅ | `bq27541` fuel gauge, 29 thermal zones, power profiles DVFS, PCIe0/QCA6390 **D3cold** (`0.84s` wake), **ADSP `100%` & SLPI `99.95%`** continuous sleep, DDR **`300 MHz`** (`99.9%`), DSI `MMCX`/UFS PHY/`dw9768`/USB3/BT power-down (**`0.227 W` / `-54.6 mA`** verified over 5.8h, `0` false wakeups) |
+| **Power** | SoC `CXSD / AOSD` | 🟡 | Linux APPS DRV-2 verified clean (`0x4100c244`, all-zero `SLEEP TCS2`, ADSP/SLPI 100% sleeping); remaining `cxsd/aosd = 0` gate resides in closed AOP / unported proprietary subsystems |
 | **N/A** | Excluded Hardware | ⛔ | Rear 5MP ultrawide `GC5035`, front IR `S5K4H7`, FM `RTC6226`, side fingerprint reader |
 
 See [docs/PORTING_MATRIX.md](docs/PORTING_MATRIX.md) and [docs/HARDWARE_MAP.md](docs/HARDWARE_MAP.md) for complete register maps, GPIO tables, and per-milestone verification logs.
@@ -88,7 +88,7 @@ See [docs/PORTING_MATRIX.md](docs/PORTING_MATRIX.md) and [docs/HARDWARE_MAP.md](
 2. **SM8250 7nm Dual-DSI Command Mode & Same-VCO Dual Refresh (`patches/0002`, `0010`, `0014`)**: Fixed the right-half black screen (`PLL_SYSTEM_MUXES = 0xc0` omission on first enable), live PLL relock timeouts, `max_linewidth` dual-LM underflows, 10-bit UBWC `-E2BIG` scanout, left/right brightness split, and implemented flicker-free `90 Hz ↔ 60 Hz` switching sharing the exact `400,101 kHz` pixel clock.
 3. **Adreno 650 Zero-Copy DMA-BUF GPU Compute ISP (`scripts/rootfs/camera/libcamera-v0.5.2-j716f.patch`)**: Moves `libcamera` SoftISP onto Adreno 650 GLES 3.2 Compute Shaders writing directly into DMA-BUF via `imageStore`, integrating factory Chromatix 6-CCT 3×3 CCMs, 17×13×4 LSC grids, motion-gated 3DNR, and 5×5 center-weighted VCM autofocus for stock GNOME Snapshot.
 4. **ZUI 15 7-Retry Boot Slot Counter Cure (`j716f-mark-boot-successful`)**: Reverse-engineered ZUI 15 `LinuxLoader.efi` and implemented a lightweight native Linux `bootctrl` equivalent that preserves `successful=1` on UFS LUN4 GPT with zero unnecessary writes.
-5. **SM8250 Deep-Sleep Blocker Fixes (`patches/0015`)**: Fixed an upstream `ufs-qcom` lane/XO clock enable refcount leak (`count 5 → 0`), added runtime PM to `camcc-sm8250` (dropping permanent `MMCX=64` & `bi_tcxo` pins), released LPASS macro/LPI clock votes during suspend, cleared DWC3 VBUS override on `USB_ROLE_NONE`, and added a `systemd` sleep hook unlocking 95% `SLPI_ISLAND` sleep.
+5. **SM8250 Deep-Sleep Power Overhaul (`patches/0015`–`0017`)**: Fixed `ufs-qcom` lane/XO clock refcount leak + UFS PHY runtime PM, `camcc-sm8250` & DSI PHY permanent `MMCX=64` leaks, PCIe0/QCA6390 **D3cold** suspend with `0.84 s` recovery, SM8250 ADSP `PRI_MI2S_IBIT` clock leak (unlocking **100% ADSP & 99.95% SLPI continuous sleep**), `dw9768` on-demand VCM power, CPU0..7 `QCOM_ICC_TAG_ACTIVE_ONLY` DDR voting (`300 MHz` for `99.9%` of sleep), idle BT UART power-down, and I2C-HID wake-key repeat suppression — cutting unplugged standby drain by **53%** from `-115 mA (~0.49 W)` to **`-54.6 mA (~0.227 W)`** (verified over 5.8h real-world standby: `4%` drop, `0` false wakeups).
 
 ---
 
@@ -132,20 +132,20 @@ Lenovo Xiaoxin Pad Pro 2021 (TB-J716F · Snapdragon 870)
    .\scripts\dump-device.ps1
    .\scripts\pull-firmware.ps1
    ```
-3. **Build mainline Linux `v6.18.71`, DTB, modules, Ubuntu rootfs, and `boot-p8.img`**:
+3. **Build mainline Linux `v6.18.71`, DTB, modules, Ubuntu rootfs, and `boot-p9.img`**:
    ```bash
    cd ~
    bash <REPO_DIR>/scripts/build-kernel.sh
    bash <REPO_DIR>/scripts/build-initramfs-p1.sh
    bash <REPO_DIR>/scripts/pack-boot-p1.sh \
      <REPO_DIR>/out/initramfs-p1.cpio.gz \
-     <REPO_DIR>/out/boot-p8.img
+     <REPO_DIR>/out/boot-p9.img
    # Optional: build full Ubuntu 24.04.5 ARM64 rootfs with all scripts/rootfs/ overlays
    sudo bash <REPO_DIR>/scripts/build-ubuntu-rootfs.sh
    ```
 4. **Flash isolated `boot_b` via `fastbootd`, sync overlays, & switch OS anytime**:
    ```powershell
-   .\scripts\boot-test.ps1 -BootImg .\out\boot-p8.img
+   .\scripts\boot-test.ps1 -BootImg .\out\boot-p9.img
    .\scripts\sync-rootfs.ps1                 # push rootfs overlay updates over SSH
    .\scripts\switch-os.ps1 -Target android   # return to untouched stock Android
    .\scripts\switch-os.ps1 -Target ubuntu    # switch back to Ubuntu Linux

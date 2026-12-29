@@ -45,13 +45,13 @@
 
 ## 核心亮点
 
-- **真正裸机主线 Linux**：基于上游 **Linux `v6.18.71` LTS** + 16 个分层主题补丁 + 完整板级设备树（`sm8250-lenovo-j716f.dts`），Kryo 585 八核满血运行（Prime 核达 **3.1872 GHz**）。
+- **真正裸机主线 Linux**：基于上游 **Linux `v6.18.71` LTS** + 17 个分层主题补丁 + 完整板级设备树（`sm8250-lenovo-j716f.dts`），Kryo 585 八核满血运行（Prime 核达 **3.1872 GHz**）。
 - **2.5K OLED 原生双刷新率 + Adreno 650 硬加速**：11.5 英寸 `2560×1600` 双 DSI 命令模式 OLED 屏幕支持 **`90 Hz ↔ 60 Hz`** 无缝切换（同 `1.200 GHz` DSI0 PLL VCO 锁频、零闪屏）；Mesa Freedreno（**OpenGL 4.6 / ES 3.2**）与 Turnip（**Vulkan 1.3**）全硬件加速，`glmark2-wayland` 实测 **`1232` 分**。
 - **自研 Adreno 650 零拷贝 GPU ISP，打通官方「相机」**：后置 13MP `OV13B10`（含 `DW9763` VCM 中心加权自动对焦 + 单机 OTP 校准 EEPROM）与前置 8MP `S5K4H7` 均通过自研 GLES 3.2 Compute **零拷贝 DMA-BUF GPU ISP**（融合原厂 Chromatix 6 色温 CCM + 17×13×4 LSC + 光流零重影 3DNR）直接输出 30fps 清晰画面，完整适配 Ubuntu 官方 GNOME Snapshot 拍照与 `12 Mbps` 高清 WebM 录像，并保留后置 LED 系统手电筒。
 - **四扬声器声学调音 + 双麦 WebRTC 降噪**：ADSP + 4 颗 Cirrus Logic `CS35L41` 加载各自独立腔体保护固件（`prot1..4.bin`），叠加 PipeWire 5 段 biquad 声学 EQ 与双麦 WebRTC 降噪 / 回声消除（并智能过滤状态栏空闲误报图标）。
 - **完整二合一笔记本体验**：原装磁吸键盘（全功能键定制映射：ESC / 返回桌面 / 锁屏 / 截图 / 全局 `Win` 组合键 / 一键中英切换）+ Elan 多指触控板 + Goodix 10 点触控与手写笔 + **霍尔磁吸保护盖合盖自动休眠 / 开盖秒亮屏** + SLPI 四轴自动旋屏。
 - **全链路无线与视频硬编解**：QCA6390 Wi-Fi 6（开启 PCIe ASPM **L1.1 / L1.2** 深度省电）+ 蓝牙 5.2 + 内置 **TCP `BBR + FQ`** + USB 3.0 SuperSpeed OTG / PD + USB-C **DisplayPort Alt Mode** + Qualcomm **Venus IRIS2** 1080p60 H.264/HEVC/VP9 硬件编解码。
-- **长续航、6 GiB 内存与轻量加固**：桌面冷启仅占 **`1.4 GiB`**（可用 **`4.0 GiB`** + `4.5 GiB` `zstd` ZRAM + `earlyoom`），整机启动 **`8.25 s`**、根目录实占 **`5.3 GiB`**；GNOME 电源模式真实联动 CPU/GPU 频点，内置 SSH 仅公钥认证与 IPv4/IPv6 双栈 `ufw` 防火墙；50% 亮度暗色桌面空载 **`1.41 W`**、1080p60 硬解观影 **`1.83 W`**、离线 `s2idle` 休眠 **`~0.38 W`**。
+- **长续航、6 GiB 内存与轻量加固**：桌面冷启仅占 **`1.4 GiB`**（可用 **`4.0 GiB`** + `4.5 GiB` `zstd` ZRAM + `earlyoom`），整机启动 **`8.25 s`**、根目录实占 **`5.3 GiB`**；GNOME 电源模式真实联动 CPU/GPU 频点，内置 SSH 仅公钥认证与 IPv4/IPv6 双栈 `ufw` 防火墙；50% 亮度暗色桌面空载 **`1.41 W`**、1080p60 硬解观影 **`1.83 W`**、拔线 `s2idle` 长待机实测 **`0.227 W`（`-54.6 mA`，5.8 小时仅掉电 `4%` / 8 小时约 `5.8%`，满电待机约 `5.7 天`）**。
 - **仿 macOS 原生顶栏网速与控制中心**：状态栏常驻实时上传/下载网速胶囊（息屏/锁屏自动停表零功耗唤醒），点击网速即可弹出原生 GNOME 46 控制中心（三簇 CPU 与 Wi-Fi 实时折线图、内存/zRAM、电芯功率/健康度/循环次数与温控、GPU/屏幕参数、可折叠详情、5 枚圆形快捷硬件开关：`自动旋转` / `保持唤醒` / `90Hz 高刷切换` / `手电筒` / `触控板反向`），并支持内联二次确认**一键无损重启到原厂 Android 或 Fastboot**。
 - **100% 开源可复现**：全部内核补丁、设备树、裸机 ARM64 引导垫片、GPU ISP 补丁、构建脚本与硬件逆向记录（[HARDWARE_MAP.md](docs/HARDWARE_MAP.md)）全部公开，不含任何闭源厂商二进制文件。
 
@@ -98,11 +98,11 @@
 | :---: | :--- | :--- |
 | ✅ | Wi-Fi 6 & 蓝牙 5.2 | QCA6390 Wi-Fi 6（开启 PCIe ASPM **L1.1 / L1.2** 深度省电）+ 蓝牙 5.2（修复 LE 扩展扫描），内置 **TCP `BBR + FQ`**，支持 mDNS 无线 SSH 调试 |
 | ✅ | USB-C 3.0 & DP 输出 | PM8150B PD 3.0 + OTG 双角色（5V Boost 供电）+ QMP Combo PHY + `NB7VPQ904M` + `FSA4480`，支持 USB 3.0 SuperSpeed 与 DP Alt Mode（`DP-1` 就绪） |
-| ✅ | 电池、温控与休眠 | `bq27541` 电量计 + 29 路热区温控；`s2idle` 休眠（`SLPI_ISLAND` 95% 覆盖、`APSS cluster_sleep_0`、DDR 下探 `547 MHz`、UFS/CAMCC/LPASS 省电修复）实测净功耗 **`~0.38 W`** |
-| 🟡 | 整片 `CXSD / AOSD` | 受上游 `pcie-qcom` 保持 QCA6390 L1.2 辅助时钟与 ADSP APR 常驻约束，`cxsd/aosd` 计数仍为 `0` |
+| ✅ | 电池、温控与休眠 | `bq27541` 电量计 + 29 路热区温控；`s2idle` 深度休眠（PCIe0/QCA6390 **D3cold**、ADSP `100%` & SLPI `99.95%` 连续深睡、DDR `99.9%` 锁在 **`300 MHz`**、DSI PHY `MMCX` / UFS PHY / `dw9768` / USB3 / BT 全链路断电）5.8h 拔线实测 **`0.227 W`（`-54.6 mA`，`0.72%/h`，0 误唤醒）** |
+| 🟡 | 整片 `CXSD / AOSD` | Linux APPS 侧已全量清零（`cluster_sleep_0 (0x4100c244)` + `SLEEP TCS2` 全零 + ADSP/SLPI 100% 休眠），剩余门控受闭源 AOP/未移植专有子系统约束，`cxsd/aosd` 计数仍为 `0` |
 | ⛔ | 暂不支持 | 后置 5MP 超广角 `GC5035`、前置红外 `S5K4H7 IR`、FM 收音机 `RTC6226`、侧边指纹识别 |
 
-> 完整分阶段（P0–P7）验收记录与实测指标见 [docs/PORTING_MATRIX.md](docs/PORTING_MATRIX.md)，全部硬件地址/GPIO/供电轨见 [docs/HARDWARE_MAP.md](docs/HARDWARE_MAP.md)。
+> 完整分阶段（P0–P9）验收记录与实测指标见 [docs/PORTING_MATRIX.md](docs/PORTING_MATRIX.md)，全部硬件地址/GPIO/供电轨见 [docs/HARDWARE_MAP.md](docs/HARDWARE_MAP.md)。
 
 ---
 
@@ -112,7 +112,7 @@
 2. **SM8250 7nm 双 DSI CMD 屏 5 项主线级修复（`patches/0002`, `0010`, `0014`）**：定位并根治右半屏黑屏根因（7nm PHY 首次上电漏写 `PLL_SYSTEM_MUXES = 0xc0`）、活态重锁 PLL 超时、DPU `max_linewidth=4096` 双 LM 欠载、10-bit UBWC `-E2BIG` 扫描失败、调光瞬间左右半屏亮度撕裂，并实现同 `400,101 kHz` 像素时钟下的 `90 Hz ↔ 60 Hz` 无缝双刷。
 3. **Adreno 650 零拷贝 DMA-BUF GPU 计算 ISP（`scripts/rootfs/camera/libcamera-v0.5.2-j716f.patch`）**：突破 ARM64 平板主线 Linux 缺少硬件 ISP 闭源库的瓶颈，将 `libcamera` SoftISP 迁至 Adreno 650 GLES 3.2 Compute Shader（零拷贝 `imageStore` 直写 DMA-BUF），完整复原原厂 Chromatix 6 色温 3×3 CCM 与 17×13×4 LSC 标定，叠加 5×5 Malvar-He-Cutler / 融合四合一、光流零重影 3DNR 与中心加权 VCM 自动对焦，透明支撑 Ubuntu 官方 GNOME Snapshot。
 4. **ZUI 15 7 次重启耗尽永久根治（`j716f-mark-boot-successful`）**：反汇编原厂 `LinuxLoader.efi` 定位 `HandleActiveSlotUnbootable` 条件，在 Linux 端实现轻量只读校验 + 按需置位 `boot_b`/`boot_a` `successful=1` 的等效 `bootctrl` 服务，兼顾安全与免维护。
-5. **SM8250 硬件深睡阻塞排查与上游级修复（`patches/0015`）**：实测定位并修复 `ufs-qcom` 车道时钟与 `RPMH_CXO_CLK` 5 倍引用计数泄漏、`camcc-sm8250` 缺失 runtime PM 与 `CLK_IS_CRITICAL` 永久锁死 `MMCX=64`、`lpass-{tx,va}-macro` & `pinctrl-lpass-lpi` 休眠未释放 ADSP 投票、`dwc3-qcom-legacy` 拔线未清 VBUS 覆盖以及 `iio-sensor-proxy` 休眠阻止 SLPI 入岛等 5 处根因。
+5. **SM8250 待机深睡全链路优化（`patches/0015`–`0017`）**：系统性根治 `ufs-qcom` 车道时钟/XO 5 倍泄漏、UFS PHY Runtime PM、`camcc-sm8250` & DSI PHY 常驻 `MMCX=64` 泄漏、PCIe0/QCA6390 休眠 **D3cold** 断电与 `0.84 s` 快速恢复、SM8250 ADSP `PRI_MI2S_IBIT` 时钟泄漏（实现 ADSP `100%` & SLPI `99.95%` 连续深睡）、`dw9768` 对焦马达按需供电、CPU0..7 DDR 仅活跃投票（休眠 `99.9%` 锁在 `300 MHz`）、空闲蓝牙串口关断及 I2C-HID 唤醒按键连击修复，将拔线待机功耗从 `-115 mA (~0.49 W)` 降低 **53%** 至 **`-54.6 mA (~0.227 W)`**（5.8 小时实测仅掉电 `4%`，0 次误唤醒）。
 6. **Qualcomm Venus IRIS2 `1.0-00093` 固件崩溃修复（`patches/0009`）**：根治该版本固件在收到空 H.264 EOS 包时触发 VPU 空指针 SFR 异常，让 GStreamer / FFmpeg 硬件编解码零崩溃运行。
 
 ---
@@ -174,7 +174,7 @@ Windows / Linux 主机（仅需 fastboot & SSH）
    bash <REPO_DIR>/scripts/build-initramfs-p1.sh
    bash <REPO_DIR>/scripts/pack-boot-p1.sh \
      <REPO_DIR>/out/initramfs-p1.cpio.gz \
-     <REPO_DIR>/out/boot-p8.img
+     <REPO_DIR>/out/boot-p9.img
    ```
 4. **制作 TF 卡 Ubuntu 24.04.5 LTS ARM64 Rootfs**（自动集成 `scripts/install-rootfs-overlays.sh` 下全套配置；后续修改配置可用 `.\scripts\sync-rootfs.ps1` 秒级同步）：
    ```powershell
@@ -182,7 +182,7 @@ Windows / Linux 主机（仅需 fastboot & SSH）
    ```
 5. **通过 `fastbootd` 刷入隔离副槽 `boot_b` 并启动**：
    ```powershell
-   .\scripts\boot-test.ps1 -BootImg .\out\boot-p8.img
+   .\scripts\boot-test.ps1 -BootImg .\out\boot-p9.img
    ```
 6. **随时在 Android (`slot a`) 与 Ubuntu (`slot b`) 之间一键无损切换**（或直接在平板顶栏控制中心一键操作）：
    ```powershell
@@ -195,11 +195,11 @@ Windows / Linux 主机（仅需 fastboot & SSH）
 
 ## 仓库结构与代码规模
 
-截至 `milestone-p8-audit-polish`，仓库共包含 **116 份追踪文件**，原创工程代码（不含 `refs/` 上游参考与文档）约 **21,270 行**（含技术文档超过 **23,600 行**）：
+截至 P9 深睡优化里程碑，仓库共包含 **117 份追踪文件**，原创工程代码（不含 `refs/` 上游参考与文档）约 **22,000 行**（含技术文档超过 **24,400 行**）：
 
 | 目录 / 模块 | 文件数 | 代码行数 | 内容说明 |
 | :--- | :---: | :---: | :--- |
-| `patches/` (`0001..0016`) | 17 | ~7,540 | 主线 Linux `v6.18.71` 分层内核补丁（双 DSI/60-90Hz、Wi-Fi/BT、Goodix/HID、DWC3 PM、Type-C 唤醒、4×CS35L41/ES7210/LPASS Runtime PM、Venus、双摄、SM8250 深睡） |
+| `patches/` (`0001..0017`) | 18 | ~8,160 | 主线 Linux `v6.18.71` 分层内核补丁（双 DSI/60-90Hz、Wi-Fi/BT、Goodix/HID 唤醒防连击、DWC3 PM、Type-C 唤醒、4×CS35L41/ES7210/LPASS Runtime PM、Venus、双摄、`dw9768` 按需供电、PCIe0 D3cold & SM8250 深睡全链路优化） |
 | `scripts/` & `scripts/rootfs/` | 58 | ~3,620 | 编译打包、统一 `install-rootfs-overlays.sh` / `sync-rootfs.ps1`、双系统安全切槽、PipeWire EQ/AEC、电源 DVFS 联动、键盘 `hwdb`、ZRAM/OOM/journald、SSH 安全加固、UCM2 配置 |
 | `scripts/rootfs/camera/*.patch` | 2 | ~4,300 | `libcamera v0.5.2` Adreno 650 零拷贝 GPU ISP / 中心加权 VCM AF / 原厂 Chromatix 标定与 PipeWire `1.4.11` 补丁 |
 | `dts/sm8250-lenovo-j716f.dts` | 1 | ~1,850 | 联想 TB-J716F 完整主线板级设备树 |

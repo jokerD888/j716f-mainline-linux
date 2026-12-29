@@ -1,15 +1,85 @@
 #!/usr/bin/env bash
-# Pause iio-sensor-proxy during system suspend (s2idle) so the SM8250 SLPI
-# sensor DSP stops streaming QMI accelerometer/ALS data and enters deep sleep
-# / island mode, then restore it cleanly on resume.
+# Lenovo TB-J716F systemd-sleep deep-sleep hook:
+# 1. Pause iio-sensor-proxy so SM8250 SLPI enters deep sleep / island mode.
+# 2. When magnetic keyboard cover lid is closed (SW_LID=1), disable I2C keyboard
+#    (4-0061) wakeup during suspend so overnight bumps never false-wake the tablet.
+# 3. When Bluetooth is idle (no connected device), soft-block BT during suspend
+#    so hci_qca shuts down 998000.serial (QUPv3/CX) and QCA6390 PMU rails drop to 0.
+
+KBD_WAKE="/sys/bus/i2c/devices/4-0061/power/wakeup"
+
+lid_is_closed() {
+  python3 - << 'PY'
+import fcntl, glob, os, sys
+EVIOCGSW = 0x8008451b
+for dev in sorted(glob.glob("/sys/class/input/event*")):
+    try:
+        name = open(os.path.join(dev, "device/name")).read().strip()
+        if name != "gpio-keys":
+            continue
+        ev = "/dev/input/" + os.path.basename(dev)
+        with open(ev, "rb") as f:
+            buf = bytearray(8)
+            fcntl.ioctl(f.fileno(), EVIOCGSW, buf, True)
+            sys.exit(0 if (buf[0] & 1) else 1)
+    except Exception:
+        pass
+sys.exit(1)
+PY
+}
+
+bt_is_unblocked() {
+  rfkill -n -o TYPE,SOFT list 2>/dev/null | awk '$1=="bluetooth" && $2=="unblocked" {found=1} END{exit !found}'
+}
+
+bt_has_connected_device() {
+  timeout 2 bluetoothctl devices Connected 2>/dev/null | grep -q '^Device '
+}
+
 case "$1" in
   pre)
+    # 1. SLPI sensor DSP sleep
     if systemctl is-active --quiet iio-sensor-proxy.service; then
       touch /run/j716f-slpi-was-active
       systemctl stop iio-sensor-proxy.service || true
     fi
+
+    # 2. Disable keyboard wakeup only when lid is closed (preserve key wake when open)
+    if [ -w "$KBD_WAKE" ] && [ "$(cat "$KBD_WAKE" 2>/dev/null)" = "enabled" ]; then
+      if lid_is_closed; then
+        echo disabled > "$KBD_WAKE" 2>/dev/null && touch /run/j716f-kbd-wake-disabled || true
+      fi
+    fi
+
+    # 3. Power down idle Bluetooth (hci_qca + 998000.serial + QCA6390 PMU BT domain)
+    if bt_is_unblocked && ! bt_has_connected_device; then
+      if rfkill block bluetooth 2>/dev/null; then
+        touch /run/j716f-bt-sleep-blocked
+        sleep 0.2
+      fi
+    fi
+
+    # 4. Ensure DWC3 + USB PHYs allow runtime suspend when unplugged
+    for udev_p in a6f8800.usb a6f8800.usb/a600000.usb 88e3000.phy 88e8000.phy; do
+      [ -w "/sys/devices/platform/soc@0/$udev_p/power/control" ] && \
+        echo auto > "/sys/devices/platform/soc@0/$udev_p/power/control" 2>/dev/null || true
+    done
     ;;
+
   post)
+    # 3. Restore Bluetooth first (non-blocking in background)
+    if [ -f /run/j716f-bt-sleep-blocked ]; then
+      rm -f /run/j716f-bt-sleep-blocked
+      rfkill unblock bluetooth 2>/dev/null || true
+    fi
+
+    # 2. Restore keyboard wakeup
+    if [ -f /run/j716f-kbd-wake-disabled ]; then
+      rm -f /run/j716f-kbd-wake-disabled
+      [ -w "$KBD_WAKE" ] && echo enabled > "$KBD_WAKE" 2>/dev/null || true
+    fi
+
+    # 1. Restore SLPI sensor proxy
     if [ -f /run/j716f-slpi-was-active ]; then
       rm -f /run/j716f-slpi-was-active
       systemctl start --no-block iio-sensor-proxy.service || true
