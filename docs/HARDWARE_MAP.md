@@ -328,3 +328,19 @@ os_patch_level = 2023-12
 3. **实机验证与 `CXSD/AOSD` 硅级排障记录**：
    - **5.80 小时（`20,882 s`）真实拔线长待机实测**：电量 `86% → 82%`（`6,573 → 6,256 mAh`, `-317 mAh`），平均电流由优化前 **`-115 mA`（`~0.49 W`）** 降至 **`-54.6 mA`（`0.227 W`，降幅 53%）**，折合 8h 约 `5.8%` / 9h 约 `6.5%` / 满电理论待机 **`~5.7 天`**；全程 **`0` 次中途误唤醒**（`SUSPEND_FAIL=0`），ADSP 深睡率 **`100.0%`**（`+20,882 s`）、SLPI 深睡率 **`99.95%`**（`+20,845 s`）、DDR `300 MHz` 驻留 **`99.9%`**（`+20,839 s`）、PCIe0 D3cold 仅 `0.84 s` 恢复、`WARNINGS=0`；
    - 经临时诊断探针证实 Linux APPS DRV-2 侧已 100% 干净（8 核进入 `0x4100c244`、`SLEEP TCS2` 全零投票、全 29 个未触达 BCM 与 3 个 ARC 清零、`disp_rsc` 全空、`ADSP`/`SLPI` 离线实测、`AOSS QMP` `prevent_*=0`），`qcom_stats/{cxsd,aosd,ddr}` 仍为 `0` 属闭源 AOP/TZ 对主线未接管专有子系统（如 `IPA`/`SPSS`/`sde_rsc`）的硬件门控约束。
+
+### 4.14 P10 BH201 microSD 休眠掉盘根治、板级断电收口与 `CXSD/AOSD` 最终硅级定案（`patches/0018`, `out/known-good/p10-mmc-standby-boot.img`）
+
+1. **`CXSD / AOSD / DDR-LPM` 最终硅级定案**：
+   - 通过 `CPU_PM_EXIT` 最深 `s2idle` 瞬间探针实锤 `apps_rsc` 全部 8 路 ARC（`cx/mx/mmcx/lcx/lmx/ebi/gfx/xo.lvl`）与 `SLEEP TCS2` 全部归零，且查清休眠期仅余 10 路外设/基础 VRM 电源轨在线（`QCA6390`、`microSD`、`UFS`、OLED、相机均已彻底 `0x00` 关断）；
+   - 从 LineageOS SM8250 完整移植 `sde_rsc_hw_v3` 序列器微码与 PDC 握手并在临时内核模块中实测成功进入 `disp_rsc` Mode-2 PDC 休眠（`PWR_CTRL=0x00001000, PC=0x2e`）并无损退出、彻底 `unbind` `a6f8800.usb`、并修复主线 `qcom_aoss.c` 的 QMP JSON 拼写错误（`res: sleep, val: %s`），实测 `cxsd/aosd/ddr_lpm` 仍全为 `0`，与全球全部公开 SM8250 主线设备一致，彻底确认剩余门控位于闭源 AOP/TZ 固件。
+2. **P0 稳定性根治：BayHub BH201 + 三星 `ED2S5` 连续休眠掉盘**：
+   - 多轮 `s2idle` 压测在纯 `v1.1.0` 第 5 轮 100% 复现根目录 `/dev/mmcblk0p2` `Input/output error`；通过纯 RAM 驻留 `/dev/kmsg` 服务捕获原始报错 `mmc0: Card stuck being busy! __mmc_poll_for_busy`（`ACMD41` 2 秒超时 `-110`）→ `card 59b4 removed`，321 ms 后 `mmc_rescan` 再次上电即恢复全速 `SDR104 202 MHz`；
+   - **双重修复**：DTS 中 `vreg_sdcard_bh201` 加固 `startup-delay-us = <25000>`、`off-on-delay-us = <50000>`；`patches/0018` 在 `drivers/mmc/core/sd.c` `_mmc_sd_resume()` 中为瞬态超时增加最多 3 次 `50 ms` 断电重上电重试。实机 **15/15 连续 `s2idle` + `fsync` 压测 0 错误、0 重试、0 掉盘**。
+3. **板级外设断电收口与系统修复（`patches/0018` + DTS + GDM）**：
+   - **Goodix `GT738x`（`goodix.c` + DTS）**：移除 `vreg_l13a_3p0` `regulator-always-on`，休眠切 sleep pinctrl 并关断 `L13A / L1C / L14A` 及上级 `1.9V Buck S5A`，唤醒干净重上电并 Reset 恢复；
+   - **`NB7VPQ904M`（`nb7vpq904m.c`）**：拔线（`TYPEC_ORIENTATION_NONE`）及 `s2idle` 时自动清除 `GEN_DEV_SET_CHIP_EN`（`0x00`），插线/唤醒自动恢复；
+   - **`ES7210`（`es7210.c`）**：空闲/静音时连同 `MIC12/34` 偏置（`0x41/0x42`）、`MIC1..4` 供电（`0x47..0x4a`）与 `ADC12/34`（`0x4b/0x4c`）一并关断（`0x00`）；
+   - **PMIC & AOSS**：`vreg_s4a_1p8` / `vreg_s5a_1p9` 切换 `RPMH_REGULATOR_MODE_AUTO`，`vreg_l5c_1p8` 切换 `RPMH_REGULATOR_MODE_LPM`；修复 `qcom_aoss.c` `prevent_aoss_sleep` QMP JSON 拼写错误；
+   - **GDM 关闭自动登录**：`/etc/gdm3/custom.conf` 置 `AutomaticLoginEnable=false`；
+   - **300 秒连续拔线待机实测**：`dChg = -4,000 uAh / 304 s`（均值 **`-47.37 mA`**，唤醒瞬时 **`-47.0 mA` / `0.194 W`**，ADSP `100.0%` 深睡），较 `v1.1.0` 再省 **`~7.6 mA`（-14%）**，较初始基线总降幅 **59%**，折合 8h 约 `4.9%` / 满电理论待机约 **`6.8 天`**。

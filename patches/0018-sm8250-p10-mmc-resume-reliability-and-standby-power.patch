@@ -1,0 +1,287 @@
+Subject: [PATCH 18/18] arm64: qcom: sm8250: P10 MMC resume retry and board standby power optimizations
+
+Fix a critical microSD rootfs s2idle resume failure and harvest remaining
+board-level standby power leaks on Lenovo TB-J716F:
+- drivers/mmc/core/sd.c: retry _mmc_sd_resume() up to 3 times with a clean
+  50 ms power-cycle when mmc_sd_init_card() hits a transient timeout
+  (e.g., ACMD41 busy -110 across BayHub BH201 bridge), preventing fatal
+  rootfs card removal across repeated s2idle cycles.
+- drivers/input/touchscreen/goodix.c: power down GT738x AVDD28 (L13A),
+  VDDIO (L14A), AVDD (L1C), and sleep pinctrl in goodix_suspend() so
+  L13A, L1C, L14A, and parent 1.9V buck S5A collapse completely in s2idle,
+  then restore rails, pinctrl, and reset cleanly in goodix_resume().
+- drivers/usb/typec/mux/nb7vpq904m.c: clear GEN_DEV_SET_CHIP_EN when
+  orientation is TYPEC_ORIENTATION_NONE (unplugged) and during system
+  suspend, restoring active lane configuration on plug-in or resume.
+- sound/soc/codecs/es7210.c: power down MIC12/34 bias (0x41/0x42), MIC1..4
+  analog power (0x47..0x4a), and ADC12/34 pairs (0x4b/0x4c) alongside
+  clock/PD gates whenever capture is idle/muted, restoring on unmute.
+- drivers/soc/qcom/qcom_aoss.c: fix malformed QMP JSON in prevent_aoss_sleep
+  debugfs entry ("res: sleep: %s" -> "res: sleep, val: %s").
+
+diff --git a/drivers/mmc/core/sd.c b/drivers/mmc/core/sd.c
+--- a/drivers/mmc/core/sd.c
++++ b/drivers/mmc/core/sd.c
+@@ -1774,6 +1774,7 @@
+ static int _mmc_sd_resume(struct mmc_host *host)
+ {
+ 	int err = 0;
++	int retries = 3;
+ 
+ 	mmc_claim_host(host);
+ 
+@@ -1782,6 +1783,14 @@
+ 
+ 	mmc_power_up(host, host->card->ocr);
+ 	err = mmc_sd_init_card(host, host->card->ocr, host->card);
++	while (err && err != -ENOENT && err != -ENOMEDIUM && retries--) {
++		pr_warn("%s: SD resume init failed (%d), retrying after power cycle\n",
++			mmc_hostname(host), err);
++		mmc_power_off(host);
++		mmc_delay(50);
++		mmc_power_up(host, host->card->ocr);
++		err = mmc_sd_init_card(host, host->card->ocr, host->card);
++	}
+ 	mmc_card_clr_suspended(host->card);
+ 
+ out:
+diff --git a/drivers/input/touchscreen/goodix.c b/drivers/input/touchscreen/goodix.c
+--- a/drivers/input/touchscreen/goodix.c
++++ b/drivers/input/touchscreen/goodix.c
+@@ -22,6 +22,7 @@
+ #include <linux/slab.h>
+ #include <linux/acpi.h>
+ #include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/unaligned.h>
+ #include "goodix.h"
+ 
+@@ -1865,6 +1866,23 @@
+ 	/* Save reference (calibration) info if necessary */
+ 	goodix_save_bak_ref(ts);
+ 
++	if (ts->gt738x_mode && ts->gpiod_rst) {
++		/*
++		 * Power down GT738x rails cleanly during system suspend so
++		 * AVDD28 (L13A), AVDD (L1C), VDDIO (L14A), and parent S5A
++		 * buck can collapse completely in s2idle.
++		 */
++		gpiod_direction_output(ts->gpiod_rst, 0);
++		goodix_irq_direction_output(ts, 0);
++		pinctrl_pm_select_sleep_state(dev);
++
++		regulator_disable(ts->vddio);
++		regulator_disable(ts->avdd28);
++		if (!IS_ERR_OR_NULL(ts->vdd))
++			regulator_disable(ts->vdd);
++		return 0;
++	}
++
+ 	/* Output LOW on the INT pin for 5 ms */
+ 	error = goodix_irq_direction_output(ts, 0);
+ 	if (error) {
+@@ -1903,6 +1921,46 @@
+ 		return 0;
+ 	}
+ 
++	if (ts->gt738x_mode && ts->gpiod_rst) {
++		pinctrl_pm_select_default_state(dev);
++
++		error = regulator_enable(ts->avdd28);
++		if (error)
++			return error;
++
++		error = regulator_enable(ts->vddio);
++		if (error) {
++			regulator_disable(ts->avdd28);
++			return error;
++		}
++
++		if (!IS_ERR_OR_NULL(ts->vdd)) {
++			error = regulator_enable(ts->vdd);
++			if (error) {
++				regulator_disable(ts->vddio);
++				regulator_disable(ts->avdd28);
++				return error;
++			}
++		}
++
++		msleep(10);
++
++		error = goodix_reset(ts);
++		if (error)
++			return error;
++
++		error = goodix_i2c_read(ts->client, ts->chip->config_addr,
++					&config_ver, 1);
++		if (error != 0 || config_ver != ts->config[0]) {
++			error = goodix_send_cfg(ts, ts->config,
++						ts->chip->config_len);
++			if (error)
++				return error;
++		}
++
++		return goodix_request_irq(ts);
++	}
++
+ 	/*
+ 	 * Exit sleep mode by outputting HIGH level to INT pin
+ 	 * for 2ms~5ms.
+diff --git a/drivers/usb/typec/mux/nb7vpq904m.c b/drivers/usb/typec/mux/nb7vpq904m.c
+--- a/drivers/usb/typec/mux/nb7vpq904m.c
++++ b/drivers/usb/typec/mux/nb7vpq904m.c
+@@ -8,6 +8,7 @@
+ #include <linux/mutex.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/pm.h>
+ #include <linux/regmap.h>
+ #include <linux/bitfield.h>
+ #include <linux/of_graph.h>
+@@ -108,6 +109,11 @@
+ {
+ 	bool reverse = (nb7->orientation == TYPEC_ORIENTATION_REVERSE);
+ 
++	if (nb7->orientation == TYPEC_ORIENTATION_NONE) {
++		regmap_write(nb7->regmap, GEN_DEV_SET_REG, 0);
++		return 0;
++	}
++
+ 	switch (nb7->mode) {
+ 	case TYPEC_STATE_SAFE:
+ 		regmap_write(nb7->regmap, GEN_DEV_SET_REG,
+@@ -440,6 +446,9 @@
+ 
+ 	gpiod_set_value(nb7->enable_gpio, 1);
+ 
++	/* Park redriver in low-power shutdown until a Type-C orientation is active */
++	nb7vpq904m_set(nb7);
++
+ 	ret = drm_aux_bridge_register(dev);
+ 	if (ret)
+ 		goto err_disable_gpio;
+@@ -511,10 +520,37 @@
+ };
+ MODULE_DEVICE_TABLE(of, nb7vpq904m_of_table);
+ 
++static int nb7vpq904m_suspend(struct device *dev)
++{
++	struct nb7vpq904m *nb7 = dev_get_drvdata(dev);
++
++	mutex_lock(&nb7->lock);
++	regmap_write(nb7->regmap, GEN_DEV_SET_REG, 0);
++	mutex_unlock(&nb7->lock);
++
++	return 0;
++}
++
++static int nb7vpq904m_resume(struct device *dev)
++{
++	struct nb7vpq904m *nb7 = dev_get_drvdata(dev);
++	int ret;
++
++	mutex_lock(&nb7->lock);
++	ret = nb7vpq904m_set(nb7);
++	mutex_unlock(&nb7->lock);
++
++	return ret;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(nb7vpq904m_pm_ops, nb7vpq904m_suspend,
++				nb7vpq904m_resume);
++
+ static struct i2c_driver nb7vpq904m_driver = {
+ 	.driver = {
+ 		.name = "nb7vpq904m",
+ 		.of_match_table = nb7vpq904m_of_table,
++		.pm = pm_sleep_ptr(&nb7vpq904m_pm_ops),
+ 	},
+ 	.probe		= nb7vpq904m_probe,
+ 	.remove		= nb7vpq904m_remove,
+diff --git a/sound/soc/codecs/es7210.c b/sound/soc/codecs/es7210.c
+--- a/sound/soc/codecs/es7210.c
++++ b/sound/soc/codecs/es7210.c
+@@ -172,6 +172,34 @@
+ 	return regmap_write(es7210->regmap, reg, 0x08);
+ }
+ 
++static void es7210_set_power(struct es7210_priv *es7210, bool on)
++{
++	if (on) {
++		regmap_write(es7210->regmap, ES7210_MIC12_BIAS_REG41, 0x70);
++		regmap_write(es7210->regmap, ES7210_MIC34_BIAS_REG42, 0x70);
++		regmap_write(es7210->regmap, ES7210_MIC1_POWER_REG47, 0x08);
++		regmap_write(es7210->regmap, ES7210_MIC2_POWER_REG48, 0x08);
++		regmap_write(es7210->regmap, ES7210_MIC3_POWER_REG49, 0x08);
++		regmap_write(es7210->regmap, ES7210_MIC4_POWER_REG4A, 0x08);
++		regmap_write(es7210->regmap, ES7210_MIC12_POWER_REG4B, 0x0f);
++		regmap_write(es7210->regmap, ES7210_MIC34_POWER_REG4C, 0x0f);
++		regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x20);
++		regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x00);
++		usleep_range(2000, 3000);
++	} else {
++		regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x3f);
++		regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x3f);
++		regmap_write(es7210->regmap, ES7210_MIC12_POWER_REG4B, 0x00);
++		regmap_write(es7210->regmap, ES7210_MIC34_POWER_REG4C, 0x00);
++		regmap_write(es7210->regmap, ES7210_MIC1_POWER_REG47, 0x00);
++		regmap_write(es7210->regmap, ES7210_MIC2_POWER_REG48, 0x00);
++		regmap_write(es7210->regmap, ES7210_MIC3_POWER_REG49, 0x00);
++		regmap_write(es7210->regmap, ES7210_MIC4_POWER_REG4A, 0x00);
++		regmap_write(es7210->regmap, ES7210_MIC12_BIAS_REG41, 0x00);
++		regmap_write(es7210->regmap, ES7210_MIC34_BIAS_REG42, 0x00);
++	}
++}
++
+ static int es7210_mute(struct snd_soc_dai *dai, int mute, int direction)
+ {
+ 	struct es7210_priv *es7210 = snd_soc_component_get_drvdata(dai->component);
+@@ -191,20 +219,12 @@
+ 	 * The reference driver leaves 0x13 at 0x00 and uses 0x03 in the
+ 	 * MUTERANGE registers to mute.
+ 	 */
+-	if (!mute) {
+-		/*
+-		 * Release ADC clock gate & power-down in sleepable mute_stream
+-		 * context instead of atomic .trigger() (I2C regmap can sleep).
+-		 */
+-		regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x20);
+-		regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x00);
+-	}
++	if (!mute)
++		es7210_set_power(es7210, true);
+ 	regmap_write(es7210->regmap, ES7210_ADC34_MUTERANGE_REG14, val);
+ 	regmap_write(es7210->regmap, ES7210_ADC12_MUTERANGE_REG15, val);
+-	if (mute) {
+-		regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x3f);
+-		regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x3f);
+-	}
++	if (mute)
++		es7210_set_power(es7210, false);
+ 	return 0;
+ }
+ 
+@@ -541,9 +561,8 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Park ADC clocks & power-down at idle until a capture stream unmutes */
+-	regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x3f);
+-	regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x3f);
++	/* Park MICBIAS, PGA, ADC clocks & power-down at idle until capture starts */
++	es7210_set_power(es7210, false);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/soc/qcom/qcom_aoss.c b/drivers/soc/qcom/qcom_aoss.c
+--- a/drivers/soc/qcom/qcom_aoss.c
++++ b/drivers/soc/qcom/qcom_aoss.c
+@@ -498,7 +498,7 @@
+ 
+ static const struct qmp_debugfs_entry qmp_debugfs_entries[QMP_DEBUGFS_FILES] = {
+ 	{ "ddr_frequency_mhz", "{class: ddr, res: fixed, val: %u}", false },
+-	{ "prevent_aoss_sleep", "{class: aoss_slp, res: sleep: %s}", true, "enable", "disable" },
++	{ "prevent_aoss_sleep", "{class: aoss_slp, res: sleep, val: %s}", true, "enable", "disable" },
+ 	{ "prevent_cx_collapse", "{class: cx_mol, res: cx, val: %s}", true, "mol", "off" },
+ 	{ "prevent_ddr_collapse", "{class: ddr_mol, res: ddr, val: %s}", true, "mol", "off" },
+ };

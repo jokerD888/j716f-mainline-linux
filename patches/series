@@ -15,3 +15,4 @@
 0015-sm8250-deep-sleep-power-optimizations.patch
 0016-sm8250-p8-audit-es7210-lpass-dwc3-typec.patch
 0017-sm8250-p9-deep-sleep-cxsd-pcie-dw9768.patch
+0018-sm8250-p10-mmc-resume-reliability-and-standby-power.patch
