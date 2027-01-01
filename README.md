@@ -51,7 +51,7 @@
 - **四扬声器声学调音 + 双麦 WebRTC 降噪**：ADSP + 4 颗 Cirrus Logic `CS35L41` 加载各自独立腔体保护固件（`prot1..4.bin`），叠加 PipeWire 5 段 biquad 声学 EQ 与双麦 WebRTC 降噪 / 回声消除（并智能过滤状态栏空闲误报图标）。
 - **完整二合一笔记本体验**：原装磁吸键盘（全功能键定制映射：ESC / 返回桌面 / 锁屏 / 截图 / 全局 `Win` 组合键 / 一键中英切换）+ Elan 多指触控板 + Goodix 10 点触控与手写笔 + **霍尔磁吸保护盖合盖自动休眠 / 开盖秒亮屏** + SLPI 四轴自动旋屏。
 - **全链路无线与视频硬编解**：QCA6390 Wi-Fi 6（开启 PCIe ASPM **L1.1 / L1.2** 深度省电）+ 蓝牙 5.2 + 内置 **TCP `BBR + FQ`** + USB 3.0 SuperSpeed OTG / PD + USB-C **DisplayPort Alt Mode** + Qualcomm **Venus IRIS2** 1080p60 H.264/HEVC/VP9 硬件编解码。
-- **长续航、6 GiB 内存与轻量加固**：桌面冷启仅占 **`1.4 GiB`**（可用 **`4.0 GiB`** + `4.5 GiB` `zstd` ZRAM + `earlyoom`），整机启动 **`8.25 s`**、根目录实占 **`5.3 GiB`**；GNOME 电源模式真实联动 CPU/GPU 频点，内置 SSH 仅公钥认证与 IPv4/IPv6 双栈 `ufw` 防火墙；50% 亮度暗色桌面空载 **`1.41 W`**、1080p60 硬解观影 **`1.83 W`**、拔线 `s2idle` 深睡实测 **`0.194 W`（`-47.0 mA`，较初始直降 59%，折合 8 小时约 `4.9%`，满电待机约 `6.8 天`）**。
+- **长续航、6 GiB 内存与轻量加固**：桌面冷启仅占 **`1.4 GiB`**（可用 **`4.0 GiB`** + `4.5 GiB` `zstd` ZRAM + `earlyoom`），整机启动 **`8.25 s`**、根目录实占 **`5.3 GiB`**；GNOME 电源模式真实联动 CPU/GPU 频点，内置 SSH 仅公钥认证与 IPv4/IPv6 双栈 `ufw` 防火墙；50% 亮度暗色桌面空载 **`1.41 W`**、1080p60 硬解观影 **`1.83 W`**、拔线 `s2idle` 实测 **11 小时真实合盖过夜**仅掉电 `6%`（含 13 分钟亮屏共 `-40.7 mA / 0.165 W`；**纯休眠 `~35–37 mA / ~0.15 W`，每 8 小时仅约 `3.8%`，满电待机约 `8.5 天`，0 误唤醒**）。
 - **仿 macOS 原生顶栏网速与控制中心**：状态栏常驻实时上传/下载网速胶囊（息屏/锁屏自动停表零功耗唤醒），点击网速即可弹出原生 GNOME 46 控制中心（三簇 CPU 与 Wi-Fi 实时折线图、内存/zRAM、电芯功率/健康度/循环次数与温控、GPU/屏幕参数、可折叠详情、5 枚圆形快捷硬件开关：`自动旋转` / `保持唤醒` / `90Hz 高刷切换` / `手电筒` / `触控板反向`），并支持内联二次确认**一键无损重启到原厂 Android 或 Fastboot**。
 - **100% 开源可复现**：全部内核补丁、设备树、裸机 ARM64 引导垫片、GPU ISP 补丁、构建脚本与硬件逆向记录（[HARDWARE_MAP.md](docs/HARDWARE_MAP.md)）全部公开，不含任何闭源厂商二进制文件。
 
@@ -98,7 +98,7 @@
 | :---: | :--- | :--- |
 | ✅ | Wi-Fi 6 & 蓝牙 5.2 | QCA6390 Wi-Fi 6（开启 PCIe ASPM **L1.1 / L1.2** 深度省电）+ 蓝牙 5.2（修复 LE 扩展扫描），内置 **TCP `BBR + FQ`**，支持 mDNS 无线 SSH 调试 |
 | ✅ | USB-C 3.0 & DP 输出 | PM8150B PD 3.0 + OTG 双角色（5V Boost 供电）+ QMP Combo PHY + `NB7VPQ904M` + `FSA4480`，支持 USB 3.0 SuperSpeed 与 DP Alt Mode（`DP-1` 就绪） |
-| ✅ | 电池、温控与休眠 | `bq27541` 电量计 + 29 路热区温控；`s2idle` 深度休眠（PCIe0/QCA6390 **D3cold**、ADSP `100%` & SLPI `99.95%` 连续深睡、DDR `99.9%` 锁 **`300 MHz`**、Goodix `L13A/L1C/L14A/S5A` + `NB7VPQ904M` + `ES7210` + DSI/UFS/`dw9768`/USB3/BT 全链路断电、BH201 microSD 15/15 连睡防掉盘）拔线实测 **`0.194 W`（`-47.0 mA`，0 误唤醒）** |
+| ✅ | 电池、温控与休眠 | `bq27541` 电量计 + 29 路热区温控；`s2idle` 深度休眠（PCIe0/QCA6390 **D3cold**、ADSP `99.96%` & SLPI `100%` 连续深睡、DDR `100%` 锁 **`300 MHz`**、Goodix `L13A/L1C/L14A/S5A` + `NB7VPQ904M` + `ES7210` + DSI/UFS/`dw9768`/USB3/BT 全链路断电、BH201 microSD 18/18 连睡防掉盘）11h 真实过夜实测 **纯休眠 `~0.15 W`（`~36 mA`，含亮屏上限 `0.165 W / 40.7 mA`，0 误唤醒）** |
 | 🟡 | 整片 `CXSD / AOSD` | 经硅级探针实锤 Linux 侧已全量清零（`apps_rsc` 8 路 ARC & `SLEEP TCS2` 全零 + LineageOS `disp_rsc` Mode-2 PDC 实测进入 `PWR_CTRL=0x1000` + USB 卸载 + AOSS QMP 修复 + ADSP/SLPI 100% 休眠），剩余门控在闭源 AOP/TZ 固件（全球所有公开 SM8250 主线设备目前均为 `0`） |
 | ⛔ | 暂不支持 | 后置 5MP 超广角 `GC5035`、前置红外 `S5K4H7 IR`、FM 收音机 `RTC6226`、侧边指纹识别 |
 
@@ -112,7 +112,7 @@
 2. **SM8250 7nm 双 DSI CMD 屏 5 项主线级修复（`patches/0002`, `0010`, `0014`）**：定位并根治右半屏黑屏根因（7nm PHY 首次上电漏写 `PLL_SYSTEM_MUXES = 0xc0`）、活态重锁 PLL 超时、DPU `max_linewidth=4096` 双 LM 欠载、10-bit UBWC `-E2BIG` 扫描失败、调光瞬间左右半屏亮度撕裂，并实现同 `400,101 kHz` 像素时钟下的 `90 Hz ↔ 60 Hz` 无缝双刷。
 3. **Adreno 650 零拷贝 DMA-BUF GPU 计算 ISP（`scripts/rootfs/camera/libcamera-v0.5.2-j716f.patch`）**：突破 ARM64 平板主线 Linux 缺少硬件 ISP 闭源库的瓶颈，将 `libcamera` SoftISP 迁至 Adreno 650 GLES 3.2 Compute Shader（零拷贝 `imageStore` 直写 DMA-BUF），完整复原原厂 Chromatix 6 色温 3×3 CCM 与 17×13×4 LSC 标定，叠加 5×5 Malvar-He-Cutler / 融合四合一、光流零重影 3DNR 与中心加权 VCM 自动对焦，透明支撑 Ubuntu 官方 GNOME Snapshot。
 4. **ZUI 15 7 次重启耗尽永久根治（`j716f-mark-boot-successful`）**：反汇编原厂 `LinuxLoader.efi` 定位 `HandleActiveSlotUnbootable` 条件，在 Linux 端实现轻量只读校验 + 按需置位 `boot_b`/`boot_a` `successful=1` 的等效 `bootctrl` 服务，兼顾安全与免维护。
-5. **SM8250 待机深睡与 microSD 唤醒可靠性全链路优化（`patches/0015`–`0018`）**：系统性根治 `ufs-qcom` 车道时钟/XO 泄漏、UFS PHY Runtime PM、`camcc` & DSI PHY `MMCX=64` 泄漏、PCIe0/QCA6390 **D3cold** 断电与 `0.84 s` 快速恢复、SM8250 ADSP `PRI_MI2S_IBIT` 时钟泄漏（ADSP `100%` & SLPI `99.95%` 连续深睡）、`dw9768` 按需供电、CPU DDR 仅活跃投票（`300 MHz`）、Goodix GT738x 休眠断电（连带关断 `L13A/L1C/L14A` 与 `1.9V Buck S5A`）、`NB7VPQ904M` 拔线/休眠关断、`ES7210` 麦偏置与 ADC 空闲断电、PMIC `S4A/S5A AUTO` 与 `L5C LPM`，并修复 BayHub BH201 microSD 连续休眠 `ACMD41` 超时掉盘（15/15 连睡 0 错），将拔线待机功耗从 `-115 mA (~0.49 W)` 降低 **59%** 至 **`-47.0 mA (~0.194 W)`**（折合 8 小时约 `4.9%`，满电待机约 `6.8 天`）。
+5. **SM8250 待机深睡与 microSD 唤醒可靠性全链路优化（`patches/0015`–`0018`）**：系统性根治 `ufs-qcom` 车道时钟/XO 泄漏、UFS PHY Runtime PM、`camcc` & DSI PHY `MMCX=64` 泄漏、PCIe0/QCA6390 **D3cold** 断电与 `0.84 s` 快速恢复、SM8250 ADSP `PRI_MI2S_IBIT` 时钟泄漏（ADSP `99.96%` & SLPI `100%` 连续深睡）、`dw9768` 按需供电、CPU DDR 仅活跃投票（`300 MHz`）、Goodix GT738x 休眠断电（连带关断 `L13A/L1C/L14A` 与 `1.9V Buck S5A`）、`NB7VPQ904M` 拔线/休眠关断、`ES7210` 麦偏置与 ADC 空闲断电、PMIC `S4A/S5A AUTO` 与 `L5C LPM`，并修复 BayHub BH201 microSD 连续休眠 `ACMD41` 超时掉盘（18/18 连睡 0 错），将拔线待机功耗从 `-115 mA (~0.49 W)` 降低约 **68%** 至 **11h 真实合盖过夜纯休眠 `~35–37 mA (~0.15 W)`**（含 13 分钟亮屏上限 `-40.7 mA / 0.165 W`，8 小时仅约 `3.8%`，满电待机约 `8.5 天`，0 次误唤醒）。
 6. **Qualcomm Venus IRIS2 `1.0-00093` 固件崩溃修复（`patches/0009`）**：根治该版本固件在收到空 H.264 EOS 包时触发 VPU 空指针 SFR 异常，让 GStreamer / FFmpeg 硬件编解码零崩溃运行。
 
 ---
@@ -174,17 +174,24 @@ Windows / Linux 主机（仅需 fastboot & SSH）
    bash <REPO_DIR>/scripts/build-initramfs-p1.sh
    bash <REPO_DIR>/scripts/pack-boot-p1.sh \
      <REPO_DIR>/out/initramfs-p1.cpio.gz \
-     <REPO_DIR>/out/boot-p9.img
+     <REPO_DIR>/out/boot-p10.img
    ```
-4. **制作 TF 卡 Ubuntu 24.04.5 LTS ARM64 Rootfs**（自动集成 `scripts/install-rootfs-overlays.sh` 下全套配置；后续修改配置可用 `.\scripts\sync-rootfs.ps1` 秒级同步）：
+4. **在 PC 端打包 Ubuntu 24.04.5 LTS ARM64 基础 Rootfs 归档**（生成 `out/ubuntu-noble-arm64-p1.tar.zst`，自动集成 `scripts/install-rootfs-overlays.sh` 下全套配置；此时尚未写入 TF 卡）：
    ```powershell
    wsl -u root -- bash <REPO_DIR>/scripts/build-ubuntu-rootfs.sh
    ```
-5. **通过 `fastbootd` 刷入隔离副槽 `boot_b` 并启动**：
+5. **通过 `fastbootd` 刷入隔离副槽 `boot_b` 并进入 USB 救援模式**：
    ```powershell
-   .\scripts\boot-test.ps1 -BootImg .\out\boot-p9.img
+   .\scripts\boot-test.ps1 -BootImg .\out\boot-p10.img
    ```
-6. **随时在 Android (`slot a`) 与 Ubuntu (`slot b`) 之间一键无损切换**（或直接在平板顶栏控制中心一键操作）：
+   > **⚠️ 首次启动画面说明（非常重要）**：当外置 TF 卡尚未部署 `LABEL=ubuntu-root` 时，刷完 `boot_b` 重启后屏幕会停在 **「Lenovo Logo + 顶部和底部两条雪花线」**——**这是完全正常的！** 出现两条雪花线说明主线 Linux 内核已成功启动（`simpledrm` 与 `arm-smmu` 重置启动映射所致），`initramfs` 等待 8 秒未找到 TF 卡 rootfs 后已自动进入 **USB CDC NCM 救援模式（`172.16.42.1`）**。此时请保持 USB-C 线连接，在 PowerShell 用 `ping 172.16.42.1` 确认网络连通即可（详情见 [docs/FAQ.md](docs/FAQ.md)）。
+6. **将 Ubuntu Rootfs 正式分区写入外置 TF 卡并重启点亮原生 OLED 画面**（仅操作外置 `/dev/mmcblk0`，绝不触碰内置 Android UFS；后续同步配置可用 `.\scripts\sync-rootfs.ps1`）：
+   ```powershell
+   .\scripts\deploy-p1-sdcard.ps1 -ConfirmFormat
+   ssh root@172.16.42.1 reboot
+   ```
+   重启后系统将从 TF 卡 `switch_root` 并自动加载原生 `msm` + `panel-raydium-rm69380` 驱动，两条雪花线立即消失并切换为清晰的 `2560×1600@90Hz` 原生控制台；随后通过 `ssh root@172.16.42.1`（默认密码 `j716f`）即可按需注入 `prep-p3/p4/p5-firmware.py` 固件并安装 GNOME Wayland 桌面。
+7. **随时在 Android (`slot a`) 与 Ubuntu (`slot b`) 之间一键无损切换**（或直接在平板顶栏控制中心一键操作）：
    ```powershell
    .\scripts\switch-os.ps1 -Target status
    .\scripts\switch-os.ps1 -Target android   # 切回原厂 Android

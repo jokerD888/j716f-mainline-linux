@@ -51,7 +51,7 @@ Not Termux, proot, chroot, container, or remote desktop: the mainline Linux kern
 - **Quad-Speaker Acoustic DSP + Dual-Mic WebRTC AEC**: ADSP + 4× Cirrus Logic `CS35L41` amplifiers loading per-cavity protection firmware (`prot1..4.bin`), paired with PipeWire 5-band acoustic EQ and dual-MEMS-mic WebRTC noise suppression & acoustic echo cancellation (with clean top-bar idle indicator filtering).
 - **True 2-in-1 Laptop Experience**: Original Lenovo magnetic keyboard (`17EF:610B` custom `hwdb` layout), Elan multitouch touchpad (`04F3:3164`), Goodix `GT738x` 10-finger touch & MPP stylus, **ROHM Hall magnetic lid sensor** (`GPIO 121` close-to-sleep / open-to-wake), and SLPI 4-sensor stack (`bmi220` auto-rotate, `ltr308` ALS, `tmf8801` ToF, compass).
 - **Full Connectivity & Hardware Video**: QCA6390 Wi-Fi 6 with **PCIe ASPM L1.1 / L1.2** supersave, Bluetooth 5.2, built-in **TCP `BBR + FQ`**, USB 3.0 SuperSpeed OTG/PD, USB-C **DisplayPort Alt Mode**, and Qualcomm **Venus IRIS2** 1080p60 H.264/HEVC/VP9 hardware decode & encode.
-- **Tuned for 6 GiB RAM, Fast Boot & Hardened Security**: **`4.0 GiB`** available RAM on full GNOME Wayland desktop (`1.4 GiB` used, **`8.25 s`** boot, **`5.3 GiB`** disk footprint) + `4.5 GiB zstd` ZRAM + `earlyoom`; real CPU/GPU DVFS power profiles; key-only SSH + dual-stack IPv4/IPv6 `ufw`; **`1.41 W`** dark desktop idle, **`1.83 W`** 1080p60 HW video playback, and **`0.194 W` (`-47.0 mA`)** unplugged `s2idle` standby (`~4.9%` per 8h night, `~6.8 days` full standby, cut by **59%** vs initial baseline, with 15/15 consecutive `s2idle` microSD reliability).
+- **Tuned for 6 GiB RAM, Fast Boot & Hardened Security**: **`4.0 GiB`** available RAM on full GNOME Wayland desktop (`1.4 GiB` used, **`8.25 s`** boot, **`5.3 GiB`** disk footprint) + `4.5 GiB zstd` ZRAM + `earlyoom`; real CPU/GPU DVFS power profiles; key-only SSH + dual-stack IPv4/IPv6 `ufw`; **`1.41 W`** dark desktop idle, **`1.83 W`** 1080p60 HW video playback, and **11-hour real-world overnight `s2idle`** verified at **`~0.15 W` (`~35–37 mA`) pure sleep** (`0.165 W / 40.7 mA` incl. 13 min screen-on, **`~3.8%` per 8h night**, **`~8.5 days`** full standby, `0` false wakeups, 18/18 microSD reliability).
 - **macOS-Inspired Top-Bar Net Speed & Control Center**: Live upload/download speed monitor pill right in the GNOME top bar (auto-pauses on screen blank/lock for zero idle wakeups); click to open the native GNOME 46 Control Center with live Cairo sparklines for 3-cluster CPU and Wi-Fi throughput, RAM/zRAM breakdown, `bq27541` battery health/cycles/wattage/thermals, Adreno 650 GPU & display stats, 5 circular hardware quick toggles (Auto-Rotate, Keep Awake, live `90 Hz ↔ 60 Hz`, Flashlight, Touchpad Natural Scroll), and inline-confirmed **one-click Reboot to Android / Fastboot**.
 - **100% Open Source & Reproducible**: Every kernel patch, DTS, bare-metal ARM64 boot shim, GPU ISP patch, rootfs script, and hardware map is tracked cleanly in Git — with zero proprietary firmware blobs redistributed.
 
@@ -74,7 +74,7 @@ Not Termux, proot, chroot, container, or remote desktop: the mainline Linux kern
 | **Camera** | Rear 13MP & Front 8MP + Flash | ✅ | `OV13B10` + `DW9763` VCM AF + `AT24` OTP + `S5K4H7`, Adreno 650 zero-copy GPU ISP 30fps, stock GNOME Snapshot `12 Mbps` WebM, `PM8150L` flashlight |
 | **Media** | Venus Video Codec | ✅ | IRIS2 1080p60 H.264/HEVC/VP9 HW decode & H.264 HW encode (GStreamer & FFmpeg, EOS SFR crash fixed) |
 | **Network** | Wi-Fi 6, BT 5.2 & BBR | ✅ | QCA6390 Wi-Fi 6 (PCIe **ASPM L1.1/L1.2** supersave) + BT 5.2, built-in **TCP `BBR + FQ`**, wireless mDNS SSH |
-| **Power** | Battery, Thermal & `s2idle` | ✅ | `bq27541` fuel gauge, 29 thermal zones, power profiles DVFS, PCIe0/QCA6390 **D3cold** (`0.84s` wake), **ADSP `100%` & SLPI `99.95%`** continuous sleep, DDR **`300 MHz`** (`99.9%`), Goodix `L13A/L1C/L14A/S5A` + `NB7VPQ904M` + `ES7210` + DSI/UFS/`dw9768`/USB3/BT power-down, BH201 microSD 15/15 `s2idle` retry fix (**`0.194 W` / `-47.0 mA`**, `0` false wakeups) |
+| **Power** | Battery, Thermal & `s2idle` | ✅ | `bq27541` fuel gauge, 29 thermal zones, power profiles DVFS, PCIe0/QCA6390 **D3cold** (`0.84s` wake), **ADSP `99.96%` & SLPI `100%`** continuous sleep, DDR **`300 MHz`** (`100%`), Goodix `L13A/L1C/L14A/S5A` + `NB7VPQ904M` + `ES7210` + DSI/UFS/`dw9768`/USB3/BT power-down, BH201 microSD 18/18 `s2idle` retry fix (**11h overnight: `~0.15 W` / `~36 mA` pure sleep**, `0.165 W / 40.7 mA` incl. 13m screen-on, `0` false wakeups) |
 | **Power** | SoC `CXSD / AOSD` | 🟡 | Silicon-verified clean on Linux side (`apps_rsc` 8 ARCs & `SLEEP TCS2` all-zero, LineageOS `disp_rsc` Mode-2 PDC sleep entered at `PWR_CTRL=0x1000`, USB unbound, AOSS QMP fixed, ADSP/SLPI 100% sleeping); remaining `cxsd/aosd = 0` gate resides in closed AOP/TZ firmware (matches all public SM8250 mainline devices) |
 | **N/A** | Excluded Hardware | ⛔ | Rear 5MP ultrawide `GC5035`, front IR `S5K4H7`, FM `RTC6226`, side fingerprint reader |
 
@@ -88,7 +88,7 @@ See [docs/PORTING_MATRIX.md](docs/PORTING_MATRIX.md) and [docs/HARDWARE_MAP.md](
 2. **SM8250 7nm Dual-DSI Command Mode & Same-VCO Dual Refresh (`patches/0002`, `0010`, `0014`)**: Fixed the right-half black screen (`PLL_SYSTEM_MUXES = 0xc0` omission on first enable), live PLL relock timeouts, `max_linewidth` dual-LM underflows, 10-bit UBWC `-E2BIG` scanout, left/right brightness split, and implemented flicker-free `90 Hz ↔ 60 Hz` switching sharing the exact `400,101 kHz` pixel clock.
 3. **Adreno 650 Zero-Copy DMA-BUF GPU Compute ISP (`scripts/rootfs/camera/libcamera-v0.5.2-j716f.patch`)**: Moves `libcamera` SoftISP onto Adreno 650 GLES 3.2 Compute Shaders writing directly into DMA-BUF via `imageStore`, integrating factory Chromatix 6-CCT 3×3 CCMs, 17×13×4 LSC grids, motion-gated 3DNR, and 5×5 center-weighted VCM autofocus for stock GNOME Snapshot.
 4. **ZUI 15 7-Retry Boot Slot Counter Cure (`j716f-mark-boot-successful`)**: Reverse-engineered ZUI 15 `LinuxLoader.efi` and implemented a lightweight native Linux `bootctrl` equivalent that preserves `successful=1` on UFS LUN4 GPT with zero unnecessary writes.
-5. **SM8250 Deep-Sleep & microSD Resume Reliability Overhaul (`patches/0015`–`0018`)**: Fixed `ufs-qcom` lane/XO clock refcount leak + UFS PHY runtime PM, `camcc-sm8250` & DSI PHY permanent `MMCX=64` leaks, PCIe0/QCA6390 **D3cold** suspend (`0.84 s` recovery), SM8250 ADSP `PRI_MI2S_IBIT` clock leak (**100% ADSP & 99.95% SLPI continuous sleep**), `dw9768` on-demand VCM power, CPU0..7 `QCOM_ICC_TAG_ACTIVE_ONLY` DDR voting (`300 MHz`), Goodix GT738x suspend rail collapse (`L13A/L1C/L14A` + `1.9V` buck `S5A`), `NB7VPQ904M` unplugged/suspend shutdown, `ES7210` idle MICBIAS/ADC power-down, PMIC `S4A/S5A AUTO` & `L5C LPM`, I2C-HID wake-key repeat suppression, and BayHub BH201 microSD `ACMD41` resume drop-out (`15/15` consecutive `s2idle` stress PASS, 0 errors) — cutting unplugged standby drain by **59%** from `-115 mA (~0.49 W)` to **`-47.0 mA (~0.194 W)`** (`~4.9%` per 8h night, `~6.8 days` full standby).
+5. **SM8250 Deep-Sleep & microSD Resume Reliability Overhaul (`patches/0015`–`0018`)**: Fixed `ufs-qcom` lane/XO clock refcount leak + UFS PHY runtime PM, `camcc-sm8250` & DSI PHY permanent `MMCX=64` leaks, PCIe0/QCA6390 **D3cold** suspend (`0.84 s` recovery), SM8250 ADSP `PRI_MI2S_IBIT` clock leak (**99.96% ADSP & 100% SLPI continuous sleep**), `dw9768` on-demand VCM power, CPU0..7 `QCOM_ICC_TAG_ACTIVE_ONLY` DDR voting (`300 MHz`), Goodix GT738x suspend rail collapse (`L13A/L1C/L14A` + `1.9V` buck `S5A`), `NB7VPQ904M` unplugged/suspend shutdown, `ES7210` idle MICBIAS/ADC power-down, PMIC `S4A/S5A AUTO` & `L5C LPM`, I2C-HID wake-key repeat suppression, and BayHub BH201 microSD `ACMD41` resume drop-out (`18/18` consecutive `s2idle` PASS, 0 errors) — cutting unplugged standby drain by **~68%** from `-115 mA (~0.49 W)` to **`~35–37 mA (~0.15 W)` pure overnight sleep** (`-40.7 mA / 0.165 W` inclusive over 11.16h with 13m screen-on, `~3.8%` per 8h night, `~8.5 days` full standby, `0` false wakeups).
 
 ---
 
@@ -132,20 +132,29 @@ Lenovo Xiaoxin Pad Pro 2021 (TB-J716F · Snapdragon 870)
    .\scripts\dump-device.ps1
    .\scripts\pull-firmware.ps1
    ```
-3. **Build mainline Linux `v6.18.71`, DTB, modules, Ubuntu rootfs, and `boot-p9.img`**:
+3. **Build mainline Linux `v6.18.71`, DTB, modules, Ubuntu rootfs archive, and `boot-p10.img`**:
    ```bash
    cd ~
    bash <REPO_DIR>/scripts/build-kernel.sh
    bash <REPO_DIR>/scripts/build-initramfs-p1.sh
    bash <REPO_DIR>/scripts/pack-boot-p1.sh \
      <REPO_DIR>/out/initramfs-p1.cpio.gz \
-     <REPO_DIR>/out/boot-p9.img
-   # Optional: build full Ubuntu 24.04.5 ARM64 rootfs with all scripts/rootfs/ overlays
+     <REPO_DIR>/out/boot-p10.img
+   # Build Ubuntu 24.04.5 ARM64 base rootfs tarball (out/ubuntu-noble-arm64-p1.tar.zst)
    sudo bash <REPO_DIR>/scripts/build-ubuntu-rootfs.sh
    ```
-4. **Flash isolated `boot_b` via `fastbootd`, sync overlays, & switch OS anytime**:
+4. **Flash isolated `boot_b` via `fastbootd` to enter USB rescue mode, then deploy Ubuntu to the microSD card**:
    ```powershell
-   .\scripts\boot-test.ps1 -BootImg .\out\boot-p9.img
+   .\scripts\boot-test.ps1 -BootImg .\out\boot-p10.img
+   ```
+   > **Note on first boot ("Lenovo logo + two horizontal snow/static lines")**: Before `LABEL=ubuntu-root` is written to the microSD card, the screen staying on the Lenovo logo with a thin magenta/white static line at the top and bottom is **100% expected** — it proves the mainline kernel booted (`simpledrm` + `arm-smmu` resetting bootloader display mappings before `msm` DRM loads) and `initramfs` has dropped into the **USB CDC NCM rescue shell (`172.16.42.1`)**. Keep USB-C plugged in, verify `ping 172.16.42.1`, then deploy the rootfs to `/dev/mmcblk0` (external microSD only; internal Android UFS is never touched) and reboot:
+   ```powershell
+   .\scripts\deploy-p1-sdcard.ps1 -ConfirmFormat
+   ssh root@172.16.42.1 reboot
+   ```
+   After reboot, the kernel `switch_root`s onto the microSD card, loads native `msm` + `panel-raydium-rm69380` (`2560×1600@90Hz`), and the snow lines disappear immediately. Connect over `ssh root@172.16.42.1` (default password `j716f`) to install firmware (`prep-p3/p4/p5-firmware.py`) and GNOME Wayland.
+5. **Sync rootfs overlays & switch OS anytime**:
+   ```powershell
    .\scripts\sync-rootfs.ps1                 # push rootfs overlay updates over SSH
    .\scripts\switch-os.ps1 -Target android   # return to untouched stock Android
    .\scripts\switch-os.ps1 -Target ubuntu    # switch back to Ubuntu Linux
