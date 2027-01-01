@@ -67,9 +67,11 @@ inst_file 0644 "camera/j716f-flashlight.desktop"        "/usr/local/share/applic
 inst_file 0755 "dualboot/j716f-switch-slot"     "/usr/local/sbin/j716f-switch-slot"
 inst_file 0440 "dualboot/91-j716f-switch-slot"  "/etc/sudoers.d/91-j716f-switch-slot"
 
-# 5. Input, keyboard hwdb & touchpad resume
+# 5. Input, keyboard hwdb, touchpad resume & automatic virtual keyboard watcher
 inst_file 0755 "input/j716f-i2c-hid-resume"     "/usr/lib/systemd/system-sleep/j716f-i2c-hid-resume"
 inst_file 0644 "input/j716f-kbd-rebind.service" "/etc/systemd/system/j716f-kbd-rebind.service"
+inst_file 0755 "input/j716f-kbd-dock"           "/usr/local/sbin/j716f-kbd-dock"
+inst_file 0644 "input/j716f-kbd-dock.service"   "/etc/systemd/system/j716f-kbd-dock.service"
 inst_file 0644 "keyboard/99-j716f-keyboard.hwdb" "/etc/udev/hwdb.d/99-j716f-keyboard.hwdb"
 
 # 6. Memory (4.5 GiB zstd ZRAM, earlyoom, journald 50M cap, Chrome/Node dev limits)
@@ -130,6 +132,7 @@ if [ "$TARGET_ROOT" = "/" ]; then
   for unit in \
     j716f-mark-boot-successful.service \
     j716f-kbd-rebind.service \
+    j716f-kbd-dock.service \
     j716f-zram.service \
     j716f-power-profile-hook.service \
     hexagonrpcd-sdsp.service; do

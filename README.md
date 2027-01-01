@@ -78,7 +78,7 @@
 | ✅ | OLED 屏幕与双刷 | EDO `RM692E6` `2560×1600` 双 DSI CMD 模式，支持 **`90 Hz` (`89.59 Hz`) ↔ `60 Hz` (`59.69 Hz`)** 在线切换、11-bit VBLANK 同步背光（消除左右半屏调光撕裂）、10-bit `XR30` + UBWC 硬件扫描输出 |
 | ✅ | Adreno 650 GPU | Mesa 25.2 Freedreno（OpenGL 4.6 / GLES 3.2）+ Turnip（Vulkan 1.3.318），`glmark2-wayland = 1232`，Chrome/Electron/Qt 原生 Wayland |
 | ✅ | 触控屏与手写笔 | Goodix `GT738x`（10 点多点触控 + 12-bit MPP 手写笔），冷启/休眠 100% 稳定无中断风暴 |
-| ✅ | 原装磁吸键盘/触控板 | Lenovo HID 键盘（`17EF:610B` 全功能键 `hwdb` 定制映射）+ Elan 多指触控板（`04F3:3164` 轻点/双指滚动/右键区），开机与休眠唤醒自动稳健恢复 |
+| ✅ | 原装磁吸键盘/触控板 | Lenovo HID 键盘（`17EF:610B` 全功能键 `hwdb` 定制映射）+ Elan 多指触控板（`04F3:3164` 轻点/双指滚动/右键区），支持拔下/反折自动弹出虚拟键盘、吸合或外接 USB/蓝牙键盘自动隐藏（`j716f-kbd-dock`） |
 | ✅ | 霍尔磁吸保护盖 | `ROHM BU52053NVX`（`TLMM GPIO 121` / `SW_LID`），合盖自动休眠、开盖即刻唤醒亮屏 |
 | ✅ | SLPI 传感器与旋屏 | `hexagonrpcd` + `libssc` + `iio-sensor-proxy` 驱动 `bmi220` 加速度计、`ltr308` 环境光、`tmf8801` 接近与指南针；顶栏亮度条集成自动亮度开关与自动旋转快捷开关 |
 

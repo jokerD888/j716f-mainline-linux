@@ -68,7 +68,7 @@ Not Termux, proot, chroot, container, or remote desktop: the mainline Linux kern
 | **Core** | Storage & Dual-Boot | ✅ | microSD UHS-I SDR104 (`202 MHz`, `67–78 MB/s` read), UFS 6 LUNs untouched, `boot_a ↔ boot_b` switch + `bootctrl` 7-retry fix |
 | **Display** | 2.5K OLED Dual Refresh | ✅ | EDO `RM692E6` `2560×1600`, live **`90 Hz` (`89.59 Hz`) ↔ `60 Hz` (`59.69 Hz`)**, VBLANK-synced 11-bit backlight, 10-bit UBWC |
 | **Display** | USB-C DP Alt Mode | ✅ | `mdss_dp` (`DP-1`) + QMP Combo PHY + `NB7VPQ904M` redriver + `FSA4480` + PM8150B TCPM |
-| **Input** | Touch, Stylus, Keyboard & Cover | ✅ | Goodix `GT738x` + MPP pen, Lenovo HID keyboard (`17EF:610B`), Elan touchpad (`04F3:3164`), Hall lid switch (`GPIO 121` `SW_LID`) |
+| **Input** | Touch, Stylus, Keyboard & Cover | ✅ | Goodix `GT738x` + MPP pen, Lenovo HID keyboard (`17EF:610B`), Elan touchpad (`04F3:3164`), Hall lid switch (`GPIO 121` `SW_LID`), auto on-screen keyboard on detach/fold-back (`j716f-kbd-dock`) |
 | **Sensors** | SLPI Sensor Suite | ✅ | `bmi220` accel (auto-rotate), `ltr308` ALS, `tmf8801` ToF, compass via `hexagonrpcd` + `libssc` + `iio-sensor-proxy` |
 | **Audio** | Quad Speakers & Dual Mics | ✅ | ADSP + 4× `CS35L41` (`prot1..4.bin`) + PipeWire 5-band EQ; LPASS VA/TX DMIC + `ES7210` + WebRTC AEC/NS |
 | **Camera** | Rear 13MP & Front 8MP + Flash | ✅ | `OV13B10` + `DW9763` VCM AF + `AT24` OTP + `S5K4H7`, Adreno 650 zero-copy GPU ISP 30fps, stock GNOME Snapshot `12 Mbps` WebM, `PM8150L` flashlight |

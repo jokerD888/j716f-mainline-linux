@@ -1,0 +1,14 @@
+[Unit]
+Description=Lenovo TB-J716F Automatic On-Screen Keyboard (Pogo/USB/BT Keyboard Watcher)
+After=systemd-udevd.service j716f-kbd-rebind.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/j716f-kbd-dock
+RuntimeDirectory=j716f-kbd-dock
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

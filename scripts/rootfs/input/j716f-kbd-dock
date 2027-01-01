@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""
+Lenovo TB-J716F Automatic On-Screen Keyboard (OSK) Daemon
+
+Zero-polling, purely event-driven watcher that enables GNOME's native virtual
+keyboard (org.gnome.desktop.a11y.applications screen-keyboard-enabled) whenever
+no usable physical keyboard is attached, and disables it immediately whenever:
+  1. The original Lenovo magnetic pogo keyboard (I2C-HID 17EF:610B) is attached
+     and unfolded (not folded behind the tablet), OR
+  2. Any external USB / 2.4 GHz / Bluetooth physical keyboard is connected.
+
+Hardware signal (verified against TB-J716F host MCU on 4-0061):
+  - The internal bridge MCU exposes vendor Report ID 0x06 via Linux evdev
+    `EV_ABS / ABS_MISC` (code 40) on the secondary 17EF:610B input node:
+      * bit 0 (0x01): kb_connect  (1 = magnetic keyboard attached, 0 = detached)
+      * bit 7 (0x80): hall_status (1 = keyboard folded behind tablet, 0 = typing)
+  - External USB/BT keyboards are tracked via pyudev netlink events and
+    verified to advertise full QWERTY typing keybits (excluding mice/headsets).
+  - Active graphical sessions (both GDM greeter and logged-in desktop users)
+    are detected via Linux inotify on /run/user with zero periodic timers so
+    s2idle standby power is completely unaffected.
+"""
+
+import ctypes
+import errno
+import fcntl
+import glob
+import logging
+import os
+import pwd
+import select
+import signal
+import struct
+import subprocess
+import time
+
+import pyudev
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="j716f-kbd-dock: %(message)s",
+)
+log = logging.getLogger("j716f-kbd-dock")
+
+# Linux input/evdev constants
+EV_KEY = 0x01
+EV_ABS = 0x03
+ABS_MISC = 40
+EVIOCGABS_MISC = 0x80184540 + ABS_MISC  # _IOR('E', 0x40 + 40, struct input_absinfo)
+INPUT_EVENT_FMT = "llHHi"
+INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
+
+# Lenovo TB-J716F pogo keyboard identifiers
+POGO_VENDOR = "17ef"
+POGO_PRODUCT = "610b"
+POGO_PHYS = "4-0061"
+
+# Keycodes required to classify an input device as a real typing keyboard
+# (KEY_Q..KEY_Y, KEY_ENTER, KEY_A, KEY_S, KEY_SPACE)
+REQUIRED_TYPING_KEYS = (16, 17, 18, 19, 20, 21, 28, 30, 31, 57)
+
+# Linux inotify constants
+IN_NONBLOCK = 0o0004000
+IN_CLOEXEC = 0o2000000
+IN_CREATE = 0x00000100
+IN_MOVED_TO = 0x00000080
+IN_DELETE_SELF = 0x00000400
+INOTIFY_HDR_FMT = "iIII"
+INOTIFY_HDR_SIZE = struct.calcsize(INOTIFY_HDR_FMT)
+
+STATE_DIR = "/run/j716f-kbd-dock"
+STATE_FILE = os.path.join(STATE_DIR, "state")
+
+SCHEMA = "org.gnome.desktop.a11y.applications"
+KEY = "screen-keyboard-enabled"
+
+
+def read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def parse_kernel_bitmask(hex_str):
+    """Parse /sys/class/input/eventN/device/capabilities/* space-separated hex bitmask."""
+    mask = 0
+    if not hex_str:
+        return 0
+    word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    for word in hex_str.split():
+        mask = (mask << word_bits) | int(word, 16)
+    return mask
+
+
+def has_typing_keys(key_mask):
+    for code in REQUIRED_TYPING_KEYS:
+        if not ((key_mask >> code) & 1):
+            return False
+    return True
+
+
+def read_abs_misc(fd):
+    buf = bytearray(24)
+    fcntl.ioctl(fd, EVIOCGABS_MISC, buf)
+    return struct.unpack("<6i", buf)[0]
+
+
+def find_pogo_nodes():
+    """Return (status_evdev_path, kbd_evdev_path) for 17EF:610B."""
+    status_path = None
+    kbd_path = None
+    for ev_dir in sorted(glob.glob("/sys/class/input/event*")):
+        dev_dir = os.path.join(ev_dir, "device")
+        vendor = read_text(os.path.join(dev_dir, "id/vendor")).lower()
+        product = read_text(os.path.join(dev_dir, "id/product")).lower()
+        if vendor != POGO_VENDOR or product != POGO_PRODUCT:
+            continue
+        ev_name = os.path.basename(ev_dir)
+        dev_node = os.path.join("/dev/input", ev_name)
+        abs_mask = parse_kernel_bitmask(read_text(os.path.join(dev_dir, "capabilities/abs")))
+        key_mask = parse_kernel_bitmask(read_text(os.path.join(dev_dir, "capabilities/key")))
+        if (abs_mask >> ABS_MISC) & 1:
+            status_path = dev_node
+        elif has_typing_keys(key_mask):
+            kbd_path = dev_node
+    return status_path, kbd_path
+
+
+def scan_external_keyboards():
+    """Return list of (dev_node, name) for non-pogo physical external keyboards."""
+    found = []
+    for ev_dir in sorted(glob.glob("/sys/class/input/event*")):
+        dev_dir = os.path.join(ev_dir, "device")
+        try:
+            real = os.path.realpath(dev_dir)
+        except OSError:
+            continue
+        if "/devices/virtual/" in real:
+            continue
+
+        vendor = read_text(os.path.join(dev_dir, "id/vendor")).lower()
+        product = read_text(os.path.join(dev_dir, "id/product")).lower()
+        phys = read_text(os.path.join(dev_dir, "phys"))
+        if (vendor == POGO_VENDOR and product == POGO_PRODUCT) or phys == POGO_PHYS:
+            continue
+
+        bustype_str = read_text(os.path.join(dev_dir, "id/bustype"))
+        try:
+            bustype = int(bustype_str, 16)
+        except ValueError:
+            continue
+        # Ignore internal SoC/PMIC/virtual/ALSA buses (0x0000, 0x0006, 0x0019)
+        if bustype in (0x0000, 0x0006, 0x0019):
+            continue
+
+        key_mask = parse_kernel_bitmask(read_text(os.path.join(dev_dir, "capabilities/key")))
+        if not has_typing_keys(key_mask):
+            continue
+
+        name = read_text(os.path.join(dev_dir, "name")) or os.path.basename(ev_dir)
+        found.append((os.path.join("/dev/input", os.path.basename(ev_dir)), name))
+    return found
+
+
+class InotifyWatcher:
+    """Minimal zero-dependency Linux inotify watcher for /run/user session buses."""
+
+    def __init__(self):
+        self._libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        self._libc.inotify_init1.argtypes = [ctypes.c_int]
+        self._libc.inotify_init1.restype = ctypes.c_int
+        self._libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        self._libc.inotify_add_watch.restype = ctypes.c_int
+        self._libc.inotify_rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+        self._libc.inotify_rm_watch.restype = ctypes.c_int
+
+        self.fd = self._libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1 failed")
+        self._wd_to_path = {}
+        self._path_to_wd = {}
+        self._watch("/run/user")
+        self._watch_existing_user_dirs()
+
+    def _watch(self, path):
+        if path in self._path_to_wd or not os.path.isdir(path):
+            return
+        wd = self._libc.inotify_add_watch(
+            self.fd,
+            path.encode("utf-8"),
+            IN_CREATE | IN_MOVED_TO | IN_DELETE_SELF,
+        )
+        if wd >= 0:
+            self._wd_to_path[wd] = path
+            self._path_to_wd[path] = wd
+
+    def _watch_existing_user_dirs(self):
+        try:
+            for entry in os.listdir("/run/user"):
+                if entry.isdigit():
+                    self._watch(os.path.join("/run/user", entry))
+        except OSError:
+            pass
+
+    def drain(self):
+        """Read pending inotify events; return True if a new session bus may have appeared."""
+        session_bus_added = False
+        while True:
+            try:
+                data = os.read(self.fd, 4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not data:
+                break
+            off = 0
+            while off + INOTIFY_HDR_SIZE <= len(data):
+                wd, mask, _cookie, name_len = struct.unpack_from(INOTIFY_HDR_FMT, data, off)
+                off += INOTIFY_HDR_SIZE
+                raw_name = data[off : off + name_len]
+                off += name_len
+                name = raw_name.split(b"\x00", 1)[0].decode("utf-8", "ignore")
+                parent = self._wd_to_path.get(wd)
+                if mask & IN_DELETE_SELF:
+                    if parent:
+                        self._wd_to_path.pop(wd, None)
+                        self._path_to_wd.pop(parent, None)
+                    continue
+                if parent == "/run/user" and name.isdigit():
+                    sub = os.path.join("/run/user", name)
+                    self._watch(sub)
+                    if os.path.exists(os.path.join(sub, "bus")):
+                        session_bus_added = True
+                elif parent and name == "bus":
+                    session_bus_added = True
+        return session_bus_added
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+
+def list_graphical_user_buses():
+    """Return list of (uid, gid, username, runtime_dir, bus_path) for active user/gdm buses."""
+    gdm_uid = None
+    try:
+        gdm_uid = pwd.getpwnam("gdm").pw_uid
+    except KeyError:
+        pass
+
+    sessions = []
+    try:
+        entries = sorted(os.listdir("/run/user"))
+    except OSError:
+        return sessions
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        uid = int(entry)
+        if uid < 1000 and uid != gdm_uid:
+            continue
+        runtime_dir = os.path.join("/run/user", entry)
+        bus_path = os.path.join(runtime_dir, "bus")
+        if not os.path.exists(bus_path):
+            continue
+        try:
+            pw = pwd.getpwuid(uid)
+        except KeyError:
+            continue
+        sessions.append((uid, pw.pw_gid, pw.pw_name, runtime_dir, bus_path))
+    return sessions
+
+
+def apply_osk_to_session(uid, gid, username, runtime_dir, bus_path, enabled):
+    """Apply org.gnome.desktop.a11y.applications screen-keyboard-enabled to one session."""
+    val_str = "true" if enabled else "false"
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": pwd.getpwuid(uid).pw_dir,
+        "USER": username,
+        "LOGNAME": username,
+        "XDG_RUNTIME_DIR": runtime_dir,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus_path}",
+    }
+    try:
+        cur = subprocess.run(
+            ["gsettings", "get", SCHEMA, KEY],
+            user=uid,
+            group=gid,
+            extra_groups=[],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if cur.returncode == 0 and cur.stdout.strip() == val_str:
+            return True
+        res = subprocess.run(
+            ["gsettings", "set", SCHEMA, KEY, val_str],
+            user=uid,
+            group=gid,
+            extra_groups=[],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if res.returncode == 0:
+            log.info("Set %s=%s for user %s (uid=%d)", KEY, val_str, username, uid)
+            return True
+        log.warning(
+            "gsettings set failed for %s (uid=%d): rc=%d err=%s",
+            username,
+            uid,
+            res.returncode,
+            res.stderr.strip(),
+        )
+        return False
+    except Exception as exc:
+        log.warning("gsettings error for %s (uid=%d): %s", username, uid, exc)
+        return False
+
+
+class KbdDockDaemon:
+    def __init__(self):
+        self.running = True
+        self.udev_ctx = pyudev.Context()
+        self.udev_mon = pyudev.Monitor.from_netlink(self.udev_ctx)
+        self.udev_mon.filter_by(subsystem="input")
+        self.udev_mon.start()
+
+        self.inotify = InotifyWatcher()
+
+        self.pogo_status_path = None
+        self.pogo_status_fd = -1
+        self.pogo_kbd_path = None
+        self.pogo_kbd_fd = -1
+
+        self.pogo_raw = 0
+        self.pogo_status_known = False
+        self.pogo_kb_connect = False
+        self.pogo_hall_folded = False
+        self.pogo_usable = False
+
+        self.ext_keyboards = []
+        self.last_applied_osk = None
+        self.applied_session_uids = set()
+
+        self._sync_due = None  # monotonic timestamp for debounced/one-shot sync
+        self._retry_due = None  # one-shot retry if a brand-new session bus wasn't ready
+
+    def _close_fd(self, fd):
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return -1
+
+    def _open_pogo_devices(self):
+        status_path, kbd_path = find_pogo_nodes()
+        if status_path != self.pogo_status_path or self.pogo_status_fd < 0:
+            self.pogo_status_fd = self._close_fd(self.pogo_status_fd)
+            self.pogo_status_path = status_path
+            if status_path:
+                try:
+                    self.pogo_status_fd = os.open(status_path, os.O_RDONLY | os.O_NONBLOCK)
+                    val = read_abs_misc(self.pogo_status_fd)
+                    self.pogo_raw = val
+                    self._update_pogo_from_raw(val, from_event=False)
+                    log.info(
+                        "Opened pogo status node %s (initial ABS_MISC=0x%02x, kb_connect=%d, hall_folded=%d, known=%s)",
+                        status_path,
+                        val,
+                        int(self.pogo_kb_connect),
+                        int(self.pogo_hall_folded),
+                        self.pogo_status_known,
+                    )
+                except OSError as exc:
+                    log.warning("Failed to open %s: %s", status_path, exc)
+                    self.pogo_status_fd = self._close_fd(self.pogo_status_fd)
+
+        # Only watch the physical key node passively if initial boot ABS_MISC was 0x00
+        # (uncertain whether booted detached vs booted attached before any report).
+        # The moment an authoritative Report ID 0x06 or first keypress arrives, we close it
+        # so normal typing causes zero daemon wakeups.
+        self.pogo_kbd_path = kbd_path
+        if not self.pogo_status_known and kbd_path and self.pogo_kbd_fd < 0:
+            try:
+                self.pogo_kbd_fd = os.open(kbd_path, os.O_RDONLY | os.O_NONBLOCK)
+                log.info("Opened passive initial-boot key probe on %s", kbd_path)
+            except OSError:
+                self.pogo_kbd_fd = -1
+        elif self.pogo_status_known and self.pogo_kbd_fd >= 0:
+            self.pogo_kbd_fd = self._close_fd(self.pogo_kbd_fd)
+
+    def _update_pogo_from_raw(self, val, from_event):
+        self.pogo_raw = val
+        self.pogo_kb_connect = bool(val & 0x01)
+        self.pogo_hall_folded = bool(val & 0x80)
+        self.pogo_usable = self.pogo_kb_connect and (not self.pogo_hall_folded)
+        if from_event or val != 0:
+            self.pogo_status_known = True
+            if self.pogo_kbd_fd >= 0:
+                self.pogo_kbd_fd = self._close_fd(self.pogo_kbd_fd)
+
+    def _handle_pogo_status_readable(self):
+        changed = False
+        try:
+            data = os.read(self.pogo_status_fd, INPUT_EVENT_SIZE * 64)
+        except BlockingIOError:
+            return False
+        except OSError as exc:
+            log.warning("Pogo status read error (%s); will reopen on udev", exc)
+            self.pogo_status_fd = self._close_fd(self.pogo_status_fd)
+            return False
+
+        for off in range(0, len(data) - INPUT_EVENT_SIZE + 1, INPUT_EVENT_SIZE):
+            _sec, _usec, etype, code, val = struct.unpack_from(INPUT_EVENT_FMT, data, off)
+            if etype == EV_ABS and code == ABS_MISC:
+                prev_connect = self.pogo_kb_connect
+                prev_folded = self.pogo_hall_folded
+                prev_usable = self.pogo_usable
+                prev_raw = self.pogo_raw
+                self._update_pogo_from_raw(val, from_event=True)
+                if (
+                    self.pogo_usable != prev_usable
+                    or self.pogo_kb_connect != prev_connect
+                    or self.pogo_hall_folded != prev_folded
+                ):
+                    log.info(
+                        "Pogo MCU status 0x%02x -> 0x%02x (kb_connect=%d, hall_folded=%d, usable=%d)",
+                        prev_raw,
+                        val,
+                        int(self.pogo_kb_connect),
+                        int(self.pogo_hall_folded),
+                        int(self.pogo_usable),
+                    )
+                    changed = True
+        return changed
+
+    def _handle_pogo_kbd_probe(self):
+        """Passive boot-time fallback: if a physical key is pressed while ABS_MISC was 0x00."""
+        try:
+            data = os.read(self.pogo_kbd_fd, INPUT_EVENT_SIZE * 32)
+        except BlockingIOError:
+            return False
+        except OSError:
+            self.pogo_kbd_fd = self._close_fd(self.pogo_kbd_fd)
+            return False
+
+        for off in range(0, len(data) - INPUT_EVENT_SIZE + 1, INPUT_EVENT_SIZE):
+            _sec, _usec, etype, _code, val = struct.unpack_from(INPUT_EVENT_FMT, data, off)
+            if etype == EV_KEY and val == 1:
+                log.info("Detected keypress on pogo keyboard during uncertain boot state -> assuming attached")
+                self.pogo_kb_connect = True
+                self.pogo_hall_folded = False
+                self.pogo_usable = True
+                self.pogo_status_known = True
+                self.pogo_kbd_fd = self._close_fd(self.pogo_kbd_fd)
+                return True
+        return False
+
+    def _handle_udev_events(self):
+        changed = False
+        while True:
+            dev = self.udev_mon.poll(0)
+            if dev is None:
+                break
+            if dev.action in ("add", "remove", "change"):
+                changed = True
+        if changed:
+            self._open_pogo_devices()
+            new_ext = scan_external_keyboards()
+            if new_ext != self.ext_keyboards:
+                log.info("External keyboards changed: %s -> %s", self.ext_keyboards, new_ext)
+                self.ext_keyboards = new_ext
+        return changed
+
+    def _want_osk(self):
+        has_external = self.pogo_usable or (len(self.ext_keyboards) > 0)
+        return not has_external
+
+    def _write_state_file(self, want_osk):
+        try:
+            os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+            tmp = STATE_FILE + ".tmp"
+            ext_names = ",".join(name for _, name in self.ext_keyboards)
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(
+                    f"pogo_raw=0x{self.pogo_raw:02x}\n"
+                    f"pogo_known={int(self.pogo_status_known)}\n"
+                    f"kb_connect={int(self.pogo_kb_connect)}\n"
+                    f"hall_folded={int(self.pogo_hall_folded)}\n"
+                    f"pogo_usable={int(self.pogo_usable)}\n"
+                    f"ext_keyboards={len(self.ext_keyboards)}\n"
+                    f"ext_keyboard_names={ext_names}\n"
+                    f"osk_enabled={int(want_osk)}\n"
+                )
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, STATE_FILE)
+        except OSError:
+            pass
+
+    def _sync_sessions(self, force_all=False):
+        want_osk = self._want_osk()
+        self._write_state_file(want_osk)
+
+        sessions = list_graphical_user_buses()
+        current_uids = {s[0] for s in sessions}
+        self.applied_session_uids &= current_uids
+
+        state_changed = want_osk != self.last_applied_osk
+        need_retry = False
+
+        for uid, gid, username, runtime_dir, bus_path in sessions:
+            if not force_all and not state_changed and uid in self.applied_session_uids:
+                continue
+            ok = apply_osk_to_session(uid, gid, username, runtime_dir, bus_path, want_osk)
+            if ok:
+                self.applied_session_uids.add(uid)
+            else:
+                need_retry = True
+
+        self.last_applied_osk = want_osk
+        if need_retry and self._retry_due is None:
+            self._retry_due = time.monotonic() + 2.0
+
+    def _schedule_sync(self, delay_sec=0.08):
+        target = time.monotonic() + delay_sec
+        if self._sync_due is None or target < self._sync_due:
+            self._sync_due = target
+
+    def run(self):
+        self._open_pogo_devices()
+        self.ext_keyboards = scan_external_keyboards()
+        log.info(
+            "Startup state: pogo_usable=%s, ext_keyboards=%d, want_osk=%s",
+            self.pogo_usable,
+            len(self.ext_keyboards),
+            self._want_osk(),
+        )
+        self._sync_sessions(force_all=True)
+
+        udev_fd = self.udev_mon.fileno()
+        inotify_fd = self.inotify.fd
+
+        try:
+            while self.running:
+                poller = select.poll()
+                poller.register(udev_fd, select.POLLIN)
+                poller.register(inotify_fd, select.POLLIN)
+                if self.pogo_status_fd >= 0:
+                    poller.register(self.pogo_status_fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+                if self.pogo_kbd_fd >= 0:
+                    poller.register(self.pogo_kbd_fd, select.POLLIN)
+
+                # Compute next one-shot deadline, or -1 (infinite sleep, 0 wakeups!)
+                now = time.monotonic()
+                next_due = None
+                for due in (self._sync_due, self._retry_due):
+                    if due is not None and (next_due is None or due < next_due):
+                        next_due = due
+                timeout_ms = -1 if next_due is None else max(0, int((next_due - now) * 1000))
+
+                try:
+                    events = poller.poll(timeout_ms)
+                except InterruptedError:
+                    continue
+
+                for fd, ev_mask in events:
+                    if fd == self.pogo_status_fd:
+                        if ev_mask & (select.POLLERR | select.POLLHUP):
+                            self.pogo_status_fd = self._close_fd(self.pogo_status_fd)
+                        elif self._handle_pogo_status_readable():
+                            self._schedule_sync(0.05)
+                    elif fd == self.pogo_kbd_fd:
+                        if self._handle_pogo_kbd_probe():
+                            self._schedule_sync(0.05)
+                    elif fd == udev_fd:
+                        if self._handle_udev_events():
+                            self._schedule_sync(0.15)
+                    elif fd == inotify_fd:
+                        if self.inotify.drain():
+                            # Wait briefly for newly created session's dconf-service to come up
+                            self._schedule_sync(0.8)
+
+                now = time.monotonic()
+                if self._sync_due is not None and now >= self._sync_due:
+                    self._sync_due = None
+                    self._sync_sessions(force_all=False)
+                if self._retry_due is not None and now >= self._retry_due:
+                    self._retry_due = None
+                    self._sync_sessions(force_all=False)
+        finally:
+            self._close_fd(self.pogo_status_fd)
+            self._close_fd(self.pogo_kbd_fd)
+            self.inotify.close()
+
+
+def main():
+    daemon = KbdDockDaemon()
+
+    def _stop(_signum, _frame):
+        daemon.running = False
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    try:
+        daemon.run()
+    except SystemExit:
+        pass
+
+
+if __name__ == "__main__":
+    main()
