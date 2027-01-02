@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
 echo "=== WSL2 System Info ==="
 echo "Host: $(uname -a)"
 echo "Home: $HOME"
 echo "Cores: $(nproc)"
 free -h
-df -h "$HOME" /mnt/d
+df -h "$HOME" "$REPO_ROOT"
 
 echo ""
 echo "=== Build Toolchain Check ==="

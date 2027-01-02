@@ -1,5 +1,6 @@
 [org/gnome/desktop/interface]
 scaling-factor=uint32 2
+text-scaling-factor=0.875
 gtk-theme='Yaru-dark'
 icon-theme='Yaru'
 color-scheme='prefer-dark'
@@ -8,11 +9,12 @@ color-scheme='prefer-dark'
 idle-delay=uint32 300
 
 [org/gnome/settings-daemon/plugins/power]
-idle-dim=true
+idle-dim=false
+idle-brightness=100
 sleep-inactive-battery-type='suspend'
 sleep-inactive-battery-timeout=900
 sleep-inactive-ac-type='nothing'
 sleep-inactive-ac-timeout=1800
 
 [org/gnome/mutter]
-experimental-features=['scale-monitor-framebuffer']
+experimental-features=@as []

@@ -3,7 +3,7 @@ import GLib from 'gi://GLib';
 
 const decoder = new TextDecoder('utf-8');
 
-function readText(path) {
+function readTextSync(path) {
     try {
         const [ok, bytes] = GLib.file_get_contents(path);
         if (!ok || !bytes)
@@ -14,9 +14,34 @@ function readText(path) {
     }
 }
 
-function readInt(path, fallback = 0) {
-    const txt = readText(path);
+function readIntSync(path, fallback = 0) {
+    const txt = readTextSync(path);
     if (txt === null)
+        return fallback;
+    const n = parseInt(txt, 10);
+    return Number.isNaN(n) ? fallback : n;
+}
+
+function readTextAsync(path, cancellable) {
+    return new Promise(resolve => {
+        try {
+            const file = Gio.File.new_for_path(path);
+            file.load_contents_async(cancellable, (f, res) => {
+                try {
+                    const [ok, bytes] = f.load_contents_finish(res);
+                    resolve(ok && bytes ? decoder.decode(bytes).trim() : null);
+                } catch (_e) {
+                    resolve(null);
+                }
+            });
+        } catch (_e) {
+            resolve(null);
+        }
+    });
+}
+
+function parseIntOr(txt, fallback = 0) {
+    if (txt === null || txt === undefined)
         return fallback;
     const n = parseInt(txt, 10);
     return Number.isNaN(n) ? fallback : n;
@@ -69,6 +94,14 @@ export function formatUptime(sec) {
     return `${Math.max(1, mins)} 分钟`;
 }
 
+/**
+ * High-performance asynchronous telemetry collector for 90Hz GNOME Shell:
+ *  - Fast RAM-backed procfs/cpufreq reads stay <0.5ms on main thread.
+ *  - Slow blocking hardware buses (bq27541 I2C ~21.7ms, PMIC SPMI ADC ~3.5ms,
+ *    and filesystem statvfs) run strictly asynchronously off the main thread
+ *    via Gio.File.load_contents_async, with static hardware fields cached and
+ *    slow health/disk stats refreshed every 30s.
+ */
 export class TelemetryCollector {
     constructor() {
         this._prevCpu = null;
@@ -77,18 +110,55 @@ export class TelemetryCollector {
         this._thermalPaths = null;
         this._usbPsyDir = null;
         this._kernelRelease = null;
+        this._osPrettyName = null;
+        this._bbrAlgo = null;
+        this._blMax = 0;
+        this._cpuMaxGHz = null;
+        this._ifaceDriverCache = {};
+
         this._cpuHistory = new Array(32).fill(0);
         this._rxHistory = new Array(32).fill(0);
         this._txHistory = new Array(32).fill(0);
+
+        this._slowInFlight = false;
+        this._lastHealthUsec = 0;
+        this._lastDiskUsec = 0;
+
+        // Cached slow/async telemetry snapshots (never block compositor main thread)
+        this._thermalVals = {};
+        this._powerCache = {
+            capacity: 0,
+            status: 'Unknown',
+            charging: false,
+            voltageV: 0,
+            currentA: 0,
+            cellW: 0,
+            powerAvgW: 0,
+            cycleCount: 0,
+            healthPct: 100,
+            batTempC: 25,
+            usbOnline: false,
+            usbV: 0,
+            usbA: 0,
+            usbW: 0,
+            pmicTempC: 25,
+            skinTempC: 25,
+            thermalText: '温控正常',
+            thermalLevel: 'ok',
+            etaText: '读取中…',
+        };
+        this._diskCache = {usedGiB: 0, totalGiB: 0};
+        this._flashOnCache = false;
     }
 
     _discoverThermalZones() {
         if (this._thermalPaths !== null)
             return this._thermalPaths;
         this._thermalPaths = {};
+        let enumerator = null;
         try {
             const dir = Gio.File.new_for_path('/sys/class/thermal');
-            const enumerator = dir.enumerate_children(
+            enumerator = dir.enumerate_children(
                 'standard::name',
                 Gio.FileQueryInfoFlags.NONE,
                 null
@@ -99,65 +169,116 @@ export class TelemetryCollector {
                 if (!name.startsWith('thermal_zone'))
                     continue;
                 const base = `/sys/class/thermal/${name}`;
-                const type = readText(`${base}/type`);
+                const type = readTextSync(`${base}/type`);
                 if (type)
                     this._thermalPaths[type] = `${base}/temp`;
             }
-            enumerator.close(null);
         } catch (_e) {
             // ignore
-        }
-        return this._thermalPaths;
-    }
-
-    _readThermalC(names) {
-        const map = this._discoverThermalZones();
-        let maxTemp = null;
-        for (const n of names) {
-            const p = map[n];
-            if (!p)
-                continue;
-            const raw = readInt(p, -999999);
-            if (raw > -100000 && raw < 200000) {
-                const c = raw / 1000.0;
-                if (maxTemp === null || c > maxTemp)
-                    maxTemp = c;
+        } finally {
+            try {
+                enumerator?.close(null);
+            } catch (_e2) {
+                // ignore
             }
         }
-        return maxTemp;
+        return this._thermalPaths;
     }
 
     _discoverUsbPsy() {
         if (this._usbPsyDir !== null)
             return this._usbPsyDir;
         this._usbPsyDir = '';
+        let enumerator = null;
         try {
             const dir = Gio.File.new_for_path('/sys/class/power_supply');
-            const enumerator = dir.enumerate_children(
+            enumerator = dir.enumerate_children(
                 'standard::name',
                 Gio.FileQueryInfoFlags.NONE,
                 null
             );
+            let fallback = '';
             let info;
             while ((info = enumerator.next_file(null)) !== null) {
                 const name = info.get_name();
-                if (name.startsWith('tcpm-source-psy') || name.includes('usb')) {
+                if (name === 'pm8150b-usb') {
                     this._usbPsyDir = `/sys/class/power_supply/${name}`;
                     break;
                 }
+                if (!fallback && (name.startsWith('tcpm-source-psy') || name.includes('usb'))) {
+                    fallback = `/sys/class/power_supply/${name}`;
+                }
             }
-            enumerator.close(null);
+            if (!this._usbPsyDir && fallback)
+                this._usbPsyDir = fallback;
         } catch (_e) {
             // ignore
+        } finally {
+            try {
+                enumerator?.close(null);
+            } catch (_e2) {
+                // ignore
+            }
         }
         return this._usbPsyDir;
     }
 
-    _sampleCpu() {
+    _getStaticCpuMax() {
+        if (this._cpuMaxGHz)
+            return this._cpuMaxGHz;
+        this._cpuMaxGHz = {
+            policy7: readIntSync('/sys/devices/system/cpu/cpufreq/policy7/cpuinfo_max_freq', 3187200) / 1e6,
+            policy4: readIntSync('/sys/devices/system/cpu/cpufreq/policy4/cpuinfo_max_freq', 2419200) / 1e6,
+            policy0: readIntSync('/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq', 1804800) / 1e6,
+        };
+        return this._cpuMaxGHz;
+    }
+
+    _getOsPrettyName() {
+        if (this._osPrettyName)
+            return this._osPrettyName;
+        const txt = readTextSync('/etc/os-release') || '';
+        const m = txt.match(/^PRETTY_NAME="?([^"\n]+)"?/m);
+        this._osPrettyName = m ? m[1].replace(/\s+LTS$/, '') : 'Ubuntu Linux';
+        return this._osPrettyName;
+    }
+
+    _getIfaceLabel(iface) {
+        if (this._ifaceDriverCache[iface])
+            return this._ifaceDriverCache[iface];
+        let label = iface === 'usb0' ? 'USB NCM' : 'NET';
+        if (iface.startsWith('wl')) {
+            label = 'QCA6390';
+        } else {
+            try {
+                const drv = GLib.file_read_link(`/sys/class/net/${iface}/device/driver`);
+                if (drv)
+                    label = GLib.path_get_basename(drv);
+            } catch (_e) {
+                // ignore
+            }
+        }
+        this._ifaceDriverCache[iface] = label;
+        return label;
+    }
+
+    _cachedMaxThermalC(names) {
+        let maxTemp = null;
+        for (const n of names) {
+            const v = this._thermalVals[n];
+            if (v !== undefined && v !== null) {
+                if (maxTemp === null || v > maxTemp)
+                    maxTemp = v;
+            }
+        }
+        return maxTemp;
+    }
+
+    _sampleCpuFast() {
         let totalPct = 0;
         let userPct = 0;
         let sysPct = 0;
-        const statTxt = readText('/proc/stat');
+        const statTxt = readTextSync('/proc/stat');
         if (statTxt) {
             const firstLine = statTxt.split('\n')[0] || '';
             const parts = firstLine.trim().split(/\s+/);
@@ -186,20 +307,20 @@ export class TelemetryCollector {
         if (this._cpuHistory.length > 32)
             this._cpuHistory.shift();
 
-        const loadTxt = readText('/proc/loadavg') || '0.00 0.00 0.00';
+        const loadTxt = readTextSync('/proc/loadavg') || '0.00 0.00 0.00';
         const loadParts = loadTxt.split(/\s+/);
         const loadStr = `${loadParts[0] || '0.00'} / ${loadParts[1] || '0.00'} / ${loadParts[2] || '0.00'}`;
 
-        const readCluster = policy => {
-            const cur = readInt(`/sys/devices/system/cpu/cpufreq/${policy}/scaling_cur_freq`, 0) / 1e6;
-            const max = readInt(`/sys/devices/system/cpu/cpufreq/${policy}/cpuinfo_max_freq`, 0) / 1e6;
-            return {cur, max};
-        };
+        const maxes = this._getStaticCpuMax();
+        const readCluster = policy => ({
+            cur: readIntSync(`/sys/devices/system/cpu/cpufreq/${policy}/scaling_cur_freq`, 0) / 1e6,
+            max: maxes[policy],
+        });
 
         const prime = readCluster('policy7');
         const perf = readCluster('policy4');
         const eff = readCluster('policy0');
-        const tempC = this._readThermalC([
+        const tempC = this._cachedMaxThermalC([
             'cluster0-thermal',
             'cluster1-thermal',
             'cpu7-top-thermal',
@@ -220,8 +341,8 @@ export class TelemetryCollector {
         };
     }
 
-    _sampleMem() {
-        const txt = readText('/proc/meminfo') || '';
+    _sampleMemFast() {
+        const txt = readTextSync('/proc/meminfo') || '';
         const map = {};
         for (const line of txt.split('\n')) {
             const m = line.match(/^([^:]+):\s+(\d+)/);
@@ -239,7 +360,7 @@ export class TelemetryCollector {
         const swapUsed = Math.max(0, swapTotal - (map.SwapFree || 0));
 
         let zramCompr = 0;
-        const zramTxt = readText('/sys/block/zram0/mm_stat');
+        const zramTxt = readTextSync('/sys/block/zram0/mm_stat');
         if (zramTxt) {
             const cols = zramTxt.trim().split(/\s+/);
             if (cols.length >= 2)
@@ -271,8 +392,8 @@ export class TelemetryCollector {
         };
     }
 
-    _sampleNet() {
-        const txt = readText('/proc/net/dev') || '';
+    _sampleNetFast() {
+        const txt = readTextSync('/proc/net/dev') || '';
         const ifaces = {};
         for (const line of txt.split('\n').slice(2)) {
             const idx = line.indexOf(':');
@@ -292,14 +413,29 @@ export class TelemetryCollector {
             }
         }
 
+        const isLinkActive = (name, st) => {
+            if (st === 'up')
+                return true;
+            // usb0 / tun0 report operstate 'unknown' when UP and passing traffic
+            if (st === 'unknown' && (name === 'usb0' || name.startsWith('tun') || name.startsWith('wg'))) {
+                const flags = readIntSync(`/sys/class/net/${name}/flags`, 0);
+                return (flags & 1) !== 0;
+            }
+            return false;
+        };
+
         let iface = 'wlp1s0';
-        const wlanState = readText('/sys/class/net/wlp1s0/operstate');
-        if (wlanState !== 'up') {
+        let ifaceState = readTextSync('/sys/class/net/wlp1s0/operstate') || 'down';
+        let linkUp = isLinkActive(iface, ifaceState);
+
+        if (!linkUp) {
             for (const candidate of Object.keys(ifaces)) {
-                if (candidate === 'lo')
+                if (candidate === 'lo' || candidate === 'wlp1s0')
                     continue;
-                if (readText(`/sys/class/net/${candidate}/operstate`) === 'up') {
+                const st = readTextSync(`/sys/class/net/${candidate}/operstate`) || 'down';
+                if (isLinkActive(candidate, st)) {
                     iface = candidate;
+                    linkUp = true;
                     break;
                 }
             }
@@ -331,15 +467,17 @@ export class TelemetryCollector {
         if (this._txHistory.length > 32)
             this._txHistory.shift();
 
-        const bbr = readText('/proc/sys/net/ipv4/tcp_congestion_control') || 'cubic';
+        if (!this._bbrAlgo)
+            this._bbrAlgo = readTextSync('/proc/sys/net/ipv4/tcp_congestion_control') || 'cubic';
+
         const isWifi = iface.startsWith('wl');
-        const linkUp = readText(`/sys/class/net/${iface}/operstate`) === 'up';
 
         return {
             iface,
+            driverLabel: this._getIfaceLabel(iface),
             title: isWifi ? 'Wi-Fi 6' : (iface === 'usb0' ? 'USB 网卡' : '网络'),
             linkUp,
-            bbr,
+            bbr: this._bbrAlgo,
             rxRate,
             txRate,
             rxBytes: cur.rxBytes,
@@ -352,140 +490,233 @@ export class TelemetryCollector {
         };
     }
 
-    _samplePower() {
-        const bat = '/sys/class/power_supply/bq27541-0';
-        const capacity = readInt(`${bat}/capacity`, 0);
-        const status = readText(`${bat}/status`) || 'Unknown';
-        const voltageV = readInt(`${bat}/voltage_now`, 0) / 1e6;
-        const currentA = readInt(`${bat}/current_now`, 0) / 1e6;
-        const powerAvgW = readInt(`${bat}/power_avg`, 0) / 1e6;
-        const cellW = voltageV * currentA;
-        const cycleCount = readInt(`${bat}/cycle_count`, 0);
-        const chargeFull = readInt(`${bat}/charge_full`, 0);
-        const chargeDesign = readInt(`${bat}/charge_full_design`, 8400000);
-        const healthPct = chargeDesign > 0
-            ? Math.min(100, Math.round((chargeFull * 100) / chargeDesign))
-            : 100;
-        const batTempC = Math.round(readInt(`${bat}/temp`, 250) / 10);
-        const timeToEmptySec = readInt(`${bat}/time_to_empty_now`, 0);
-
-        const usbDir = this._discoverUsbPsy();
-        const usbOnline = usbDir ? readInt(`${usbDir}/online`, 0) === 1 : false;
-        const usbV = usbDir ? readInt(`${usbDir}/voltage_now`, 0) / 1e6 : 0;
-        const usbA = usbDir ? readInt(`${usbDir}/current_now`, 0) / 1e6 : 0;
-        const usbW = usbV * usbA;
-
-        const pmicTempC = Math.round(
-            this._readThermalC(['pm8150l-thermal', 'pm8150-thermal', 'pm8150b-thermal']) ?? batTempC
-        );
-        const skinTempC = Math.round(
-            this._readThermalC(['aoss0-thermal', 'aoss1-thermal', 'pm8150b-thermal']) ?? batTempC
-        );
-
-        let thermalText = '温控正常';
-        let thermalLevel = 'ok';
-        if (pmicTempC >= 55 || batTempC >= 45) {
-            thermalText = '温度偏高';
-            thermalLevel = 'crit';
-        } else if (pmicTempC >= 45 || batTempC >= 40) {
-            thermalText = '温热';
-            thermalLevel = 'warn';
-        }
-
-        const charging = status === 'Charging' || status === 'Full' || usbOnline;
-        let etaText = '电池供电中';
-        if (status === 'Full') {
-            etaText = '外部电源供电 · 已充满';
-        } else if (charging) {
-            etaText = usbW > 0.5 ? `外部电源快充中 (${usbV.toFixed(1)} V)` : '外部电源供电';
-        } else if (timeToEmptySec > 60 && timeToEmptySec < 86400 * 5) {
-            const hrs = (timeToEmptySec / 3600).toFixed(1);
-            etaText = `电池供电 · 预计剩余 ${hrs} 小时`;
-        }
-
-        return {
-            capacity,
-            status,
-            charging,
-            voltageV,
-            currentA,
-            cellW,
-            powerAvgW,
-            cycleCount,
-            healthPct,
-            batTempC,
-            usbOnline,
-            usbV,
-            usbA,
-            usbW,
-            pmicTempC,
-            skinTempC,
-            thermalText,
-            thermalLevel,
-            etaText,
-        };
-    }
-
-    _sampleHardware() {
+    _sampleHardwareFast() {
         const gpuMHz = Math.round(
-            readInt('/sys/class/devfreq/3d00000.gpu/cur_freq', 0) / 1e6
+            readIntSync('/sys/class/devfreq/3d00000.gpu/cur_freq', 0) / 1e6
         );
         const gpuTempC = Math.round(
-            this._readThermalC(['gpu-top-thermal', 'gpu-bottom-thermal']) ?? 0
+            this._cachedMaxThermalC(['gpu-top-thermal', 'gpu-bottom-thermal']) ?? 0
         );
 
-        const blCur = readInt('/sys/class/backlight/ae94000.dsi.0/brightness', 0);
-        const blMax = readInt('/sys/class/backlight/ae94000.dsi.0/max_brightness', 2047);
-        const brightnessPct = blMax > 0 ? Math.round((blCur * 100) / blMax) : 0;
+        if (!this._blMax)
+            this._blMax = readIntSync('/sys/class/backlight/ae94000.dsi.0/max_brightness', 2047);
+        const blCur = readIntSync('/sys/class/backlight/ae94000.dsi.0/brightness', 0);
+        const brightnessPct = this._blMax > 0 ? Math.round((blCur * 100) / this._blMax) : 0;
 
-        let diskUsedGB = 0;
-        let diskTotalGB = 0;
-        try {
-            const fsInfo = Gio.File.new_for_path('/').query_filesystem_info(
-                'filesystem::size,filesystem::free',
-                null
-            );
-            const sz = fsInfo.get_attribute_uint64('filesystem::size');
-            const free = fsInfo.get_attribute_uint64('filesystem::free');
-            diskTotalGB = sz / 1e9;
-            diskUsedGB = Math.max(0, (sz - free) / 1e9);
-        } catch (_e) {
-            // ignore
-        }
-
-        const upTxt = readText('/proc/uptime') || '0';
+        const upTxt = readTextSync('/proc/uptime') || '0';
         const uptimeSec = parseFloat(upTxt.split(/\s+/)[0]) || 0;
 
         if (!this._kernelRelease) {
-            const ver = readText('/proc/sys/kernel/osrelease') || '6.18.71';
+            const ver = readTextSync('/proc/sys/kernel/osrelease') || '6.18.71';
             this._kernelRelease = ver.split('-')[0];
         }
-
-        const flashCur = readInt('/sys/class/leds/white:flash-0/brightness', 0);
 
         return {
             gpuMHz,
             gpuTempC,
             brightnessPct,
-            diskUsedGB,
-            diskTotalGB,
+            diskUsedGB: this._diskCache.usedGiB,
+            diskTotalGB: this._diskCache.totalGiB,
             uptimeStr: formatUptime(uptimeSec),
             kernelShort: this._kernelRelease,
-            flashlightOn: flashCur > 0,
+            osPretty: this._getOsPrettyName(),
+            flashlightOn: this._flashOnCache,
         };
     }
 
+    /**
+     * Asynchronously refreshes all slow/blocking sysfs I2C (bq27541), SPMI PMIC thermal,
+     * LED brightness, and root filesystem stats off the GNOME Shell main thread.
+     */
+    async refreshSlowAsync(cancellable = null) {
+        if (this._slowInFlight)
+            return false;
+        this._slowInFlight = true;
+        try {
+            const nowUsec = GLib.get_monotonic_time();
+            const needHealth = (nowUsec - this._lastHealthUsec) > 30e6 || this._lastHealthUsec === 0;
+            const needDisk = (nowUsec - this._lastDiskUsec) > 30e6 || this._lastDiskUsec === 0;
+
+            const bat = '/sys/class/power_supply/bq27541-0';
+            const usbDir = this._discoverUsbPsy();
+            const tMap = this._discoverThermalZones();
+
+            // Deduplicated thermal list (every PMIC/SoC zone read at most once per tick)
+            const thermalNames = [
+                'cluster0-thermal', 'cluster1-thermal',
+                'cpu7-top-thermal', 'cpu4-top-thermal', 'cpu0-thermal',
+                'gpu-top-thermal', 'gpu-bottom-thermal',
+                'pm8150l-thermal', 'pm8150-thermal', 'pm8150b-thermal',
+                'aoss0-thermal', 'aoss1-thermal',
+            ].filter(n => Boolean(tMap[n]));
+
+            const paths = [
+                `${bat}/capacity`,
+                `${bat}/status`,
+                `${bat}/voltage_now`,
+                `${bat}/current_now`,
+                `${bat}/power_avg`,
+                `${bat}/temp`,
+                `${bat}/time_to_empty_now`,
+                '/sys/class/leds/white:flash-0/brightness',
+            ];
+            const healthIdx = paths.length;
+            if (needHealth) {
+                paths.push(`${bat}/cycle_count`, `${bat}/charge_full`, `${bat}/charge_full_design`);
+            }
+            const usbIdx = paths.length;
+            if (usbDir) {
+                paths.push(`${usbDir}/online`, `${usbDir}/voltage_now`, `${usbDir}/current_now`);
+            }
+            const thermIdx = paths.length;
+            for (const n of thermalNames)
+                paths.push(tMap[n]);
+
+            const diskPromise = needDisk
+                ? new Promise(resolve => {
+                    try {
+                        Gio.File.new_for_path('/').query_filesystem_info_async(
+                            'filesystem::size,filesystem::free',
+                            GLib.PRIORITY_DEFAULT_IDLE,
+                            cancellable,
+                            (f, res) => {
+                                try {
+                                    const info = f.query_filesystem_info_finish(res);
+                                    const sz = info.get_attribute_uint64('filesystem::size');
+                                    const free = info.get_attribute_uint64('filesystem::free');
+                                    const GiB = 1024 * 1024 * 1024;
+                                    resolve({
+                                        totalGiB: sz / GiB,
+                                        usedGiB: Math.max(0, (sz - free) / GiB),
+                                    });
+                                } catch (_e) {
+                                    resolve(null);
+                                }
+                            }
+                        );
+                    } catch (_e) {
+                        resolve(null);
+                    }
+                })
+                : Promise.resolve(null);
+
+            const [results, diskRes] = await Promise.all([
+                Promise.all(paths.map(p => readTextAsync(p, cancellable))),
+                diskPromise,
+            ]);
+
+            if (cancellable?.is_cancelled())
+                return false;
+
+            // Update thermal cache
+            for (let i = 0; i < thermalNames.length; i++) {
+                const raw = parseIntOr(results[thermIdx + i], -999999);
+                if (raw > -100000 && raw < 200000)
+                    this._thermalVals[thermalNames[i]] = raw / 1000.0;
+            }
+
+            if (diskRes) {
+                this._diskCache = diskRes;
+                this._lastDiskUsec = nowUsec;
+            }
+
+            this._flashOnCache = parseIntOr(results[7], 0) > 0;
+
+            const capacity = parseIntOr(results[0], this._powerCache.capacity);
+            const status = results[1] || this._powerCache.status;
+            const voltageV = parseIntOr(results[2], 0) / 1e6;
+            const currentA = parseIntOr(results[3], 0) / 1e6;
+            const powerAvgW = parseIntOr(results[4], 0) / 1e6;
+            const batTempC = Math.round(parseIntOr(results[5], 250) / 10);
+            const timeToEmptySec = parseIntOr(results[6], 0);
+            const cellW = voltageV * currentA;
+
+            let cycleCount = this._powerCache.cycleCount;
+            let healthPct = this._powerCache.healthPct;
+            if (needHealth) {
+                cycleCount = parseIntOr(results[healthIdx], cycleCount);
+                const chargeFull = parseIntOr(results[healthIdx + 1], 0);
+                const chargeDesign = parseIntOr(results[healthIdx + 2], 8400000);
+                if (chargeDesign > 0 && chargeFull > 0)
+                    healthPct = Math.min(100, Math.round((chargeFull * 100) / chargeDesign));
+                this._lastHealthUsec = nowUsec;
+            }
+
+            const usbOnline = usbDir ? parseIntOr(results[usbIdx], 0) === 1 : false;
+            const usbV = usbDir ? parseIntOr(results[usbIdx + 1], 0) / 1e6 : 0;
+            const usbA = usbDir ? parseIntOr(results[usbIdx + 2], 0) / 1e6 : 0;
+            const usbW = usbV * usbA;
+
+            const pmicTempC = Math.round(
+                this._cachedMaxThermalC(['pm8150l-thermal', 'pm8150-thermal', 'pm8150b-thermal']) ?? batTempC
+            );
+            const skinTempC = Math.round(
+                this._cachedMaxThermalC(['aoss0-thermal', 'aoss1-thermal', 'pm8150b-thermal']) ?? batTempC
+            );
+
+            let thermalText = '温控正常';
+            let thermalLevel = 'ok';
+            if (pmicTempC >= 55 || batTempC >= 45) {
+                thermalText = '温度偏高';
+                thermalLevel = 'crit';
+            } else if (pmicTempC >= 45 || batTempC >= 40) {
+                thermalText = '温热';
+                thermalLevel = 'warn';
+            }
+
+            const charging = status === 'Charging' || status === 'Full' || usbOnline;
+            let etaText = '电池供电中';
+            if (status === 'Full') {
+                etaText = '外部电源供电 · 已充满';
+            } else if (charging) {
+                etaText = usbW > 0.5 ? `外部电源快充中 (${usbV.toFixed(1)} V)` : '外部电源供电';
+            } else if (timeToEmptySec > 60 && timeToEmptySec < 86400 * 5) {
+                const hrs = (timeToEmptySec / 3600).toFixed(1);
+                etaText = `电池供电 · 预计剩余 ${hrs} 小时`;
+            }
+
+            this._powerCache = {
+                capacity,
+                status,
+                charging,
+                voltageV,
+                currentA,
+                cellW,
+                powerAvgW,
+                cycleCount,
+                healthPct,
+                batTempC,
+                usbOnline,
+                usbV,
+                usbA,
+                usbW,
+                pmicTempC,
+                skinTempC,
+                thermalText,
+                thermalLevel,
+                etaText,
+            };
+            return true;
+        } finally {
+            this._slowInFlight = false;
+        }
+    }
+
+    setFlashlightHint(on) {
+        this._flashOnCache = Boolean(on);
+    }
+
     sampleNetOnly() {
-        return this._sampleNet();
+        return this._sampleNetFast();
     }
 
     collect() {
         return {
-            cpu: this._sampleCpu(),
-            mem: this._sampleMem(),
-            net: this._sampleNet(),
-            power: this._samplePower(),
-            hw: this._sampleHardware(),
+            cpu: this._sampleCpuFast(),
+            mem: this._sampleMemFast(),
+            net: this._sampleNetFast(),
+            power: this._powerCache,
+            hw: this._sampleHardwareFast(),
         };
     }
 }

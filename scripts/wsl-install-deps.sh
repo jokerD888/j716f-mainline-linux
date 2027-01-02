@@ -68,9 +68,9 @@ fi
 
 if [ "$DRY_RUN" = "1" ]; then
   DRY_TMP="$(mktemp -d /tmp/j716f-apt-dry.XXXXXX)"
+  trap 'rm -rf "$DRY_TMP"' EXIT
   mkdir -p "$DRY_TMP/lists/partial"
   apt-get "${APT_OPTS[@]}" -o "Dir::State::lists=$DRY_TMP/lists" -o "Dir::Cache=$DRY_TMP" update
-  rm -rf "$DRY_TMP"
   echo "=== DRY RUN OK ==="
   exit 0
 fi
@@ -78,14 +78,15 @@ fi
 sudo apt-get "${APT_OPTS[@]}" update
 sudo apt-get "${APT_OPTS[@]}" install -y \
   build-essential \
-  bc bison flex libssl-dev libelf-dev libncurses-dev \
+  bc bison flex libssl-dev libelf-dev libncurses-dev swig \
   dwarves cpio gzip lz4 xz-utils zstd \
   device-tree-compiler \
   gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+  clang lld llvm \
   python3 python3-pip \
   android-sdk-libsparse-utils mkbootimg \
   debootstrap qemu-user-static binfmt-support \
-  dosfstools e2fsprogs parted rsync curl wget git
+  dosfstools e2fsprogs f2fs-tools parted rsync curl wget git
 
 echo ""
 echo "=== Creating WSL2 native ext4 workspace ==="

@@ -1,1 +1,3 @@
-ACTION=="add", SUBSYSTEM=="udc", RUN+="/bin/systemctl --no-block restart j716f-usb-gadget.service"
+# Only trigger restart after initial boot activation completes so udev does not SIGTERM
+# an in-flight j716f-usb-gadget.sh during boot; still rebinds cleanly on OTG host->device switches.
+ACTION=="add", SUBSYSTEM=="udc", RUN+="/bin/sh -c 'if /bin/systemctl is-active --quiet j716f-usb-gadget.service; then /bin/systemctl --no-block restart j716f-usb-gadget.service; fi'"

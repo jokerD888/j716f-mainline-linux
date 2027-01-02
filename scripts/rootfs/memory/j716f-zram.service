@@ -1,6 +1,9 @@
 [Unit]
-Description=TB-J716F 4.5 GiB zstd ZRAM Swap
-After=local-fs.target
+Description=TB-J716F 4.5 GiB ZRAM Swap (LZ4+ZSTD multi-comp when available)
+DefaultDependencies=no
+After=local-fs-pre.target systemd-modules-load.service
+Before=swap.target earlyoom.service shutdown.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
@@ -8,4 +11,4 @@ RemainAfterExit=yes
 ExecStart=/usr/local/sbin/j716f-zram.sh
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=swap.target

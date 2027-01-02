@@ -1,7 +1,8 @@
 # Allow desktop user (uaccess / video group) to allocate dma-bufs from SystemHeap / udmabuf
 # for libcamera Software ISP (intentionally NOT granting tiny 32 MiB CMA 'reserved' heap).
-SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660", TAG+="uaccess"
-KERNEL=="udmabuf", GROUP="video", MODE="0660", TAG+="uaccess"
+ACTION=="add|change", SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660", TAG+="uaccess"
+ACTION=="add|change", KERNEL=="udmabuf", GROUP="video", MODE="0660", TAG+="uaccess"
 
-# Allow desktop user (video group) to control Rear PM8150L flash / torch LED
-SUBSYSTEM=="leds", KERNEL=="white:flash-0", RUN+="/bin/chgrp video /sys/class/leds/white:flash-0/brightness /sys/class/leds/white:flash-0/flash_brightness /sys/class/leds/white:flash-0/flash_timeout /sys/class/leds/white:flash-0/flash_strobe", RUN+="/bin/chmod 0664 /sys/class/leds/white:flash-0/brightness /sys/class/leds/white:flash-0/flash_brightness /sys/class/leds/white:flash-0/flash_timeout /sys/class/leds/white:flash-0/flash_strobe"
+# Allow desktop user (video group) to control Rear PM8150L torch brightness only
+# (keep 1.5A flash_strobe root-only to prevent accidental thermal/PMIC abuse).
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="white:flash-0", TAG+="uaccess", RUN+="/bin/chgrp video /sys/class/leds/white:flash-0/brightness", RUN+="/bin/chmod 0664 /sys/class/leds/white:flash-0/brightness"

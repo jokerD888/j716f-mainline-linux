@@ -1,4 +1,5 @@
-# TB-J716F 6 GiB RAM earlyoom guard:
-# Trigger before desktop freezes (<5% RAM and <5% swap), protect core desktop/SSH/proxy daemon,
-# prefer reclaiming runaway browser/WebKit tabs or heavy compiler/Node processes.
-EARLYOOM_ARGS="-r 60 -m 5 -s 5 --avoid '(^|/)(gnome-shell|systemd|sshd|dbus-daemon|verge-mihomo)$' --prefer '(^|/)(chrome|WebKitWebProces|cc1|cc1plus|ld|node|rustc|cargo)$'"
+# TB-J716F 6 GiB RAM + ZRAM-only earlyoom guard:
+# With in-RAM ZRAM, uncompressible allocations (GPU GEM/video) can exhaust MemAvailable
+# while virtual ZRAM disksize still reports >5% free, so trigger on MemAvailable alone
+# (-m 8,4 -s 100,100) and log only hourly (-r 3600) to avoid microSD journal churn.
+EARLYOOM_ARGS="-r 3600 -m 8,4 -s 100,100 --avoid '(^|/)(gnome-shell|systemd|systemd-journal|systemd-logind|sshd|dbus-daemon|NetworkManager|pipewire|wireplumber|Xwayland|verge-mihomo|clash-verge)$' --prefer '(^|/)(chrome|chromium|Isolated Web Co|WebKitWebProces|cc1|cc1plus|ld|ld\.lld|node|rustc|cargo)$'"

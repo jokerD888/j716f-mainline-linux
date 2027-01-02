@@ -34,6 +34,8 @@ stock_boot, stock_dtb_out, shim_bin, ml_dtb, ml_img, shim_img_out = sys.argv[1:7
 with open(stock_boot, "rb") as f:
     hdr = f.read(4096)
     magic, ksz, kaddr, rsz, raddr, ssz, saddr, taddr, pgsz, hver, osver = struct.unpack("<8s10I", hdr[:48])
+    assert magic == b"ANDROID!", f"Bad stock boot magic {magic!r}"
+    assert hver == 2, f"Unexpected stock boot header_version {hver} (expected 2)"
     rec_sz = struct.unpack("<I", hdr[1632:1636])[0]
     dtb_sz = struct.unpack("<I", hdr[1648:1652])[0]
     align = lambda n: ((n + pgsz - 1) // pgsz) * pgsz
@@ -100,5 +102,8 @@ if [ "$SZ" -ge "$MAX_SZ" ]; then
   exit 1
 fi
 
-cp -f "$OUT_IMG" "$REPO_WIN/out/boot-test.img"
-ls -lh "$OUT_IMG" "$REPO_WIN/out/boot-test.img"
+TEST_IMG="$REPO_WIN/out/boot-test.img"
+if [ "$(realpath -m "$OUT_IMG")" != "$(realpath -m "$TEST_IMG")" ]; then
+  cp -f "$OUT_IMG" "$TEST_IMG"
+fi
+ls -lh "$OUT_IMG" "$TEST_IMG"

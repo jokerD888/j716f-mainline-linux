@@ -1,19 +1,15 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """
 j716f-mark-boot-successful:
 Mainline Linux equivalent of Android's bootctrl markBootSuccessful() for Lenovo TB-J716F.
 
-ZUI 15 ABL decrements boot_b's 3-bit retry counter (7 -> 0) on every reboot unless
-GPT attribute bit 54 (PART_ATT_SUCCESSFUL_VAL) is set. Once it reaches 0, ABL marks
-boot_b unbootable and refuses to fall back to boot_a unless boot_a also has bit 54 set.
-
-This service runs once after multi-user boot succeeds:
-  - Dynamically resolves the UFS LUN holding boot_a/boot_b via /dev/disk/by-partlabel/boot_b.
-  - Verifies Primary & Backup GPT signatures, CRCs, and exact partition-array parity.
-  - If boot_b is already active+successful and boot_a is already successful, performs ZERO writes.
-  - Otherwise updates ONLY the 64-bit GPT attribute fields of boot_a/boot_b (never partition data)
-    and updates both Primary and Backup GPT headers with verified CRC32 checksums.
+Hardened UFS LUN4 GPT writer:
+  - Verifies parent disk belongs to internal SM8250 UFS controller (1d84000.ufshc).
+  - Serializes LUN4 writes with j716f-switch-slot via flock(/run/j716f-lun4-gpt.lock).
+  - Validates GPT header signature & bounds BEFORE allocating buffers.
+  - Verifies exact os.pwrite() byte counts, BLKFLSBUF flush, and exact byte + CRC32 readback.
 """
+import fcntl
 import os
 import struct
 import sys
@@ -21,6 +17,8 @@ import time
 import zlib
 
 SECTOR_SIZE = 4096
+BLKFLSBUF = 0x1261
+LOCK_PATH = "/run/j716f-lun4-gpt.lock"
 BIT_ACTIVE = 1 << 50
 MASK_RETRY = 0x7 << 51
 BIT_SUCCESSFUL = 1 << 54
@@ -38,6 +36,8 @@ def resolve_lun4_disk():
     part_dev = os.path.realpath(part_link)
     part_name = os.path.basename(part_dev)
     sys_part = os.path.realpath(f"/sys/class/block/{part_name}")
+    if "1d84000.ufshc" not in sys_part:
+        raise RuntimeError(f"Refusing non-UFS target {sys_part} for boot_b")
     parent_name = os.path.basename(os.path.dirname(sys_part))
     disk_dev = f"/dev/{parent_name}"
     if not os.path.exists(disk_dev):
@@ -50,13 +50,20 @@ def resolve_lun4_disk():
     return disk_dev
 
 
-def verify_gpt(hdr_bytes, parts_bytes, label):
+def validate_gpt_header_bounds(hdr_bytes, label):
     if len(hdr_bytes) < 92:
         raise RuntimeError(f"{label}: header too short")
-    sig, rev, hsz, hcrc, res, cur_lba, bak_lba, first_lba, last_lba = struct.unpack_from("<8sIIIIQQQQ", hdr_bytes, 0)
-    part_lba, num_parts, part_sz, pcrc = struct.unpack_from("<QIII", hdr_bytes, 72)
-    if sig != b"EFI PART" or hsz != 92 or part_sz != 128 or num_parts < 34:
-        raise RuntimeError(f"{label}: invalid GPT header (sig={sig!r} hsz={hsz} part_sz={part_sz} n={num_parts})")
+    sig, _rev, hsz, _hcrc, _res, cur_lba, bak_lba, _first_lba, _last_lba = struct.unpack_from("<8sIIIIQQQQ", hdr_bytes, 0)
+    part_lba, num_parts, part_sz, _pcrc = struct.unpack_from("<QIII", hdr_bytes, 72)
+    if sig != b"EFI PART" or hsz != 92 or part_sz != 128 or not (34 <= num_parts <= 1024):
+        raise RuntimeError(f"{label}: invalid GPT header bounds (sig={sig!r} hsz={hsz} part_sz={part_sz} n={num_parts})")
+    return cur_lba, bak_lba, part_lba, num_parts, part_sz
+
+
+def verify_gpt(hdr_bytes, parts_bytes, label):
+    cur_lba, bak_lba, part_lba, num_parts, part_sz = validate_gpt_header_bounds(hdr_bytes, label)
+    hcrc = struct.unpack_from("<I", hdr_bytes, 16)[0]
+    pcrc = struct.unpack_from("<I", hdr_bytes, 88)[0]
     hz = bytearray(hdr_bytes[:92])
     struct.pack_into("<I", hz, 16, 0)
     calc_hcrc = zlib.crc32(hz) & 0xFFFFFFFF
@@ -74,6 +81,12 @@ def verify_gpt(hdr_bytes, parts_bytes, label):
     }
 
 
+def pwrite_full(fd, data, offset, label):
+    written = os.pwrite(fd, data, offset)
+    if written != len(data):
+        raise OSError(f"{label}: short write ({written} != {len(data)} bytes at offset {offset})")
+
+
 def decode_attr(attr):
     return (
         f"0x{attr:016x} (prio={(attr>>48)&3} act={(attr>>50)&1} "
@@ -85,95 +98,116 @@ def main():
     dry_run = "--dry-run" in sys.argv
     disk = resolve_lun4_disk()
 
-    with open(disk, "rb") as f:
-        f.seek(1 * SECTOR_SIZE)
-        pri_hdr = bytearray(f.read(SECTOR_SIZE))
-        p_part_lba, p_num, p_sz, _ = struct.unpack_from("<QIII", pri_hdr, 72)
-        arr_bytes = ((p_num * p_sz) + SECTOR_SIZE - 1) // SECTOR_SIZE * SECTOR_SIZE
-        f.seek(p_part_lba * SECTOR_SIZE)
-        pri_parts = bytearray(f.read(arr_bytes))
-        pinfo = verify_gpt(pri_hdr, pri_parts, f"{disk} Primary GPT")
+    lock_fd = None
+    if not dry_run:
+        lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-        bak_lba = pinfo["bak_lba"]
-        f.seek(bak_lba * SECTOR_SIZE)
-        bak_hdr = bytearray(f.read(SECTOR_SIZE))
-        b_part_lba = struct.unpack_from("<Q", bak_hdr, 72)[0]
-        f.seek(b_part_lba * SECTOR_SIZE)
-        bak_parts = bytearray(f.read(arr_bytes))
-        binfo = verify_gpt(bak_hdr, bak_parts, f"{disk} Backup GPT")
-
-    if pri_parts[: p_num * p_sz] != bak_parts[: p_num * p_sz]:
-        raise RuntimeError("Primary and Backup GPT partition arrays differ; refusing to modify")
-
-    idx_a = idx_b = None
-    for i in range(p_num):
-        off = i * p_sz
-        name = pri_parts[off + 56 : off + 128].decode("utf-16le", errors="ignore").rstrip("\x00")
-        if name == "boot_a":
-            idx_a = i
-        elif name == "boot_b":
-            idx_b = i
-    if idx_a is None or idx_b is None:
-        raise RuntimeError(f"boot_a/boot_b not found in {disk} GPT")
-
-    attr_a = struct.unpack_from("<Q", pri_parts, idx_a * p_sz + 48)[0]
-    attr_b = struct.unpack_from("<Q", pri_parts, idx_b * p_sz + 48)[0]
-    print(f"{disk}: boot_a={decode_attr(attr_a)}, boot_b={decode_attr(attr_b)}")
-
-    if not (attr_b & BIT_ACTIVE):
-        print("boot_b is not the active slot; skipping GPT update.")
-        return 0
-
-    new_a = (attr_a | BIT_SUCCESSFUL) & ~BIT_UNBOOTABLE
-    new_b = ((attr_b | BIT_SUCCESSFUL | MASK_RETRY) & ~BIT_UNBOOTABLE)
-
-    if new_a == attr_a and new_b == attr_b:
-        print("A/B slot flags already healthy (boot_a & boot_b successful=1); 0 bytes written.")
-        return 0
-
-    print(f"Updating flags -> boot_a={decode_attr(new_a)}, boot_b={decode_attr(new_b)}")
-    if dry_run:
-        print("Dry-run mode: no writes performed.")
-        return 0
-
-    for parts_buf, hdr_buf, label in [
-        (pri_parts, pri_hdr, "Patched Primary GPT"),
-        (bak_parts, bak_hdr, "Patched Backup GPT"),
-    ]:
-        struct.pack_into("<Q", parts_buf, idx_a * p_sz + 48, new_a)
-        struct.pack_into("<Q", parts_buf, idx_b * p_sz + 48, new_b)
-        new_pcrc = zlib.crc32(parts_buf[: p_num * p_sz]) & 0xFFFFFFFF
-        struct.pack_into("<I", hdr_buf, 88, new_pcrc)
-        struct.pack_into("<I", hdr_buf, 16, 0)
-        new_hcrc = zlib.crc32(hdr_buf[:92]) & 0xFFFFFFFF
-        struct.pack_into("<I", hdr_buf, 16, new_hcrc)
-        verify_gpt(hdr_buf, parts_buf, label)
-
-    fd = os.open(disk, os.O_RDWR | os.O_SYNC)
     try:
-        os.pwrite(fd, bytes(pri_parts), pinfo["part_lba"] * SECTOR_SIZE)
-        os.pwrite(fd, bytes(pri_hdr), pinfo["cur_lba"] * SECTOR_SIZE)
-        os.pwrite(fd, bytes(bak_parts), binfo["part_lba"] * SECTOR_SIZE)
-        os.pwrite(fd, bytes(bak_hdr), binfo["cur_lba"] * SECTOR_SIZE)
-        os.fsync(fd)
+        with open(disk, "rb") as f:
+            f.seek(1 * SECTOR_SIZE)
+            pri_hdr = bytearray(f.read(SECTOR_SIZE))
+            _cur, bak_lba, p_part_lba, p_num, p_sz = validate_gpt_header_bounds(pri_hdr, f"{disk} Primary GPT")
+            arr_bytes = ((p_num * p_sz) + SECTOR_SIZE - 1) // SECTOR_SIZE * SECTOR_SIZE
+            f.seek(p_part_lba * SECTOR_SIZE)
+            pri_parts = bytearray(f.read(arr_bytes))
+            pinfo = verify_gpt(pri_hdr, pri_parts, f"{disk} Primary GPT")
+
+            f.seek(bak_lba * SECTOR_SIZE)
+            bak_hdr = bytearray(f.read(SECTOR_SIZE))
+            _bcur, _bbak, b_part_lba, b_num, b_sz = validate_gpt_header_bounds(bak_hdr, f"{disk} Backup GPT")
+            if b_num != p_num or b_sz != p_sz:
+                raise RuntimeError("Primary and Backup GPT partition array geometry mismatch")
+            f.seek(b_part_lba * SECTOR_SIZE)
+            bak_parts = bytearray(f.read(arr_bytes))
+            binfo = verify_gpt(bak_hdr, bak_parts, f"{disk} Backup GPT")
+
+        if pri_parts[: p_num * p_sz] != bak_parts[: p_num * p_sz]:
+            raise RuntimeError("Primary and Backup GPT partition arrays differ; refusing to modify")
+
+        idx_a = idx_b = None
+        for i in range(p_num):
+            off = i * p_sz
+            name = pri_parts[off + 56 : off + 128].decode("utf-16le", errors="ignore").rstrip("\x00")
+            if name == "boot_a":
+                idx_a = i
+            elif name == "boot_b":
+                idx_b = i
+        if idx_a is None or idx_b is None:
+            raise RuntimeError(f"boot_a/boot_b not found in {disk} GPT")
+
+        attr_a = struct.unpack_from("<Q", pri_parts, idx_a * p_sz + 48)[0]
+        attr_b = struct.unpack_from("<Q", pri_parts, idx_b * p_sz + 48)[0]
+        print(f"{disk}: boot_a={decode_attr(attr_a)}, boot_b={decode_attr(attr_b)}")
+
+        if not (attr_b & BIT_ACTIVE):
+            print("boot_b is not the active slot; skipping GPT update.")
+            return 0
+
+        new_a = (attr_a | BIT_SUCCESSFUL) & ~BIT_UNBOOTABLE
+        new_b = (attr_b | BIT_SUCCESSFUL | MASK_RETRY) & ~BIT_UNBOOTABLE
+
+        if new_a == attr_a and new_b == attr_b:
+            print("A/B slot flags already healthy (boot_a & boot_b successful=1); 0 bytes written.")
+            return 0
+
+        print(f"Updating flags -> boot_a={decode_attr(new_a)}, boot_b={decode_attr(new_b)}")
+        if dry_run:
+            print("Dry-run mode: no writes performed.")
+            return 0
+
+        for parts_buf, hdr_buf, label in [
+            (pri_parts, pri_hdr, "Patched Primary GPT"),
+            (bak_parts, bak_hdr, "Patched Backup GPT"),
+        ]:
+            struct.pack_into("<Q", parts_buf, idx_a * p_sz + 48, new_a)
+            struct.pack_into("<Q", parts_buf, idx_b * p_sz + 48, new_b)
+            new_pcrc = zlib.crc32(parts_buf[: p_num * p_sz]) & 0xFFFFFFFF
+            struct.pack_into("<I", hdr_buf, 88, new_pcrc)
+            struct.pack_into("<I", hdr_buf, 16, 0)
+            new_hcrc = zlib.crc32(hdr_buf[:92]) & 0xFFFFFFFF
+            struct.pack_into("<I", hdr_buf, 16, new_hcrc)
+            verify_gpt(hdr_buf, parts_buf, label)
+
+        pri_parts_b = bytes(pri_parts)
+        pri_hdr_b = bytes(pri_hdr)
+        bak_parts_b = bytes(bak_parts)
+        bak_hdr_b = bytes(bak_hdr)
+
+        fd = os.open(disk, os.O_RDWR | os.O_SYNC)
+        try:
+            pwrite_full(fd, pri_parts_b, pinfo["part_lba"] * SECTOR_SIZE, "Primary parts")
+            pwrite_full(fd, pri_hdr_b, pinfo["cur_lba"] * SECTOR_SIZE, "Primary hdr")
+            pwrite_full(fd, bak_parts_b, binfo["part_lba"] * SECTOR_SIZE, "Backup parts")
+            pwrite_full(fd, bak_hdr_b, binfo["cur_lba"] * SECTOR_SIZE, "Backup hdr")
+            os.fsync(fd)
+            try:
+                fcntl.ioctl(fd, BLKFLSBUF)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+
+        with open(disk, "rb") as f:
+            f.seek(pinfo["cur_lba"] * SECTOR_SIZE)
+            rb_ph = f.read(SECTOR_SIZE)
+            f.seek(pinfo["part_lba"] * SECTOR_SIZE)
+            rb_pp = f.read(arr_bytes)
+            verify_gpt(rb_ph, rb_pp, "Readback Primary GPT")
+            f.seek(binfo["cur_lba"] * SECTOR_SIZE)
+            rb_bh = f.read(SECTOR_SIZE)
+            f.seek(binfo["part_lba"] * SECTOR_SIZE)
+            rb_bp = f.read(arr_bytes)
+            verify_gpt(rb_bh, rb_bp, "Readback Backup GPT")
+            if rb_ph != pri_hdr_b or rb_pp != pri_parts_b or rb_bh != bak_hdr_b or rb_bp != bak_parts_b:
+                raise RuntimeError("Readback bytes mismatch after UFS LUN4 GPT write!")
+
+        print("Successfully marked boot_b (and fallback boot_a) successful in UFS LUN4 GPT!")
+        return 0
     finally:
-        os.close(fd)
-
-    # Read-back verification
-    with open(disk, "rb") as f:
-        f.seek(pinfo["cur_lba"] * SECTOR_SIZE)
-        rb_ph = f.read(SECTOR_SIZE)
-        f.seek(pinfo["part_lba"] * SECTOR_SIZE)
-        rb_pp = f.read(arr_bytes)
-        verify_gpt(rb_ph, rb_pp, "Readback Primary GPT")
-        f.seek(binfo["cur_lba"] * SECTOR_SIZE)
-        rb_bh = f.read(SECTOR_SIZE)
-        f.seek(binfo["part_lba"] * SECTOR_SIZE)
-        rb_bp = f.read(arr_bytes)
-        verify_gpt(rb_bh, rb_bp, "Readback Backup GPT")
-
-    print("Successfully marked boot_b (and fallback boot_a) successful in UFS LUN4 GPT!")
-    return 0
+        if lock_fd is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
 
 
 if __name__ == "__main__":

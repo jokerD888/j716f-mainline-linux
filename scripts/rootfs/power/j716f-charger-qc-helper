@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Automatic DWC3 soft_connect handoff for PM8150B QC2.0/QC3.0 wall chargers.
+# - On USB detach (online=0): immediately re-enables DWC3 soft_connect so PC
+#   USB CDC NCM SSH enumerates instantly on the next PC plug-in.
+# - On USB attach (online=1): waits 1.5s for any PC host to enumerate; if no
+#   USB host enumerated (wall charger) and USB-PD is not active, drops DWC3's
+#   1.5k D+ pull-up (soft_connect=disconnect, keeping usb_1_hsphy powered) and
+#   triggers PM8150B APSD+HVDCP rerun for full 18-20W QC2.0/QC3.0 charging.
+set -euo pipefail
+
+PSY="/sys/class/power_supply/pm8150b-usb"
+CHG="/sys/devices/platform/soc@0/c440000.spmi/spmi-0/0-02/c440000.spmi:pmic@2:charger@1000"
+UDC="/sys/class/udc/a600000.usb"
+LOCK="/run/j716f-charger-qc.lock"
+
+[ -d "$PSY" ] && [ -d "$CHG" ] && [ -d "$UDC" ] || exit 0
+
+online="$(cat "$PSY/online" 2>/dev/null || echo 0)"
+if [ "$online" != "1" ]; then
+  # Unplugged: always restore D+ pull-up immediately for next PC connection
+  echo connect > "$UDC/soft_connect" 2>/dev/null || true
+  exit 0
+fi
+
+exec 9>"$LOCK"
+flock -n 9 || exit 0
+
+proto="$(cat "$CHG/charger_protocol" 2>/dev/null || echo None)"
+case "$proto" in
+  QC3.0|QC2.0|USB-PD|USB-PD-PPS) exit 0 ;;
+esac
+
+# Never interfere if USB-C PD is already negotiated on TCPM
+for tp in /sys/class/power_supply/tcpm-source-psy-*; do
+  [ -r "$tp/usb_type" ] || continue
+  if grep -qE '\[PD\]|\[PD_PPS\]' "$tp/usb_type" 2>/dev/null; then
+    exit 0
+  fi
+done
+
+# Give PC USB hosts plenty of time to enumerate CDC NCM gadget
+sleep 1.5
+
+online="$(cat "$PSY/online" 2>/dev/null || echo 0)"
+if [ "$online" != "1" ]; then
+  echo connect > "$UDC/soft_connect" 2>/dev/null || true
+  exit 0
+fi
+
+proto="$(cat "$CHG/charger_protocol" 2>/dev/null || echo None)"
+case "$proto" in
+  QC3.0|QC2.0|USB-PD|USB-PD-PPS) exit 0 ;;
+esac
+
+udc_state="$(cat "$UDC/state" 2>/dev/null || echo "not attached")"
+case "$udc_state" in
+  configured|addressed|default)
+    # Real USB host PC enumerated -> keep gadget connected
+    exit 0
+    ;;
+esac
+
+# Wall charger confirmed: drop D+ pull-up while keeping HS-PHY powered, rerun APSD+HVDCP
+echo disconnect > "$UDC/soft_connect" 2>/dev/null || true
+sleep 0.3
+echo 1 > "$CHG/rerun_apsd" 2>/dev/null || true

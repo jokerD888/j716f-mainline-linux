@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Serialize concurrent boot & udev UDC rebind invocations
+exec 9>/run/j716f-usb-gadget.lock
+flock -w 8 9 || exit 0
+
 G=/sys/kernel/config/usb_gadget/j716f
 
 if ! mountpoint -q /sys/kernel/config; then
   mount -t configfs configfs /sys/kernel/config
 fi
 
-# Wait up to 10s for DWC3 UDC
+# Wait up to 3s for DWC3 UDC (avoids stalling ssh.service for 10s when booting in OTG host mode)
 UDC=""
-for _ in $(seq 1 50); do
+for _ in $(seq 1 15); do
   UDC="$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)"
   [ -n "$UDC" ] && break
   sleep 0.2
@@ -24,6 +28,7 @@ fi
 if [ -f "$G/UDC" ] && [ "$(cat "$G/UDC" 2>/dev/null || true)" = "$UDC" ]; then
   if ip addr show dev usb0 2>/dev/null | grep -q "172.16.42.1/24"; then
     ip link set usb0 up 2>/dev/null || true
+    systemctl --no-block start j716f-usb-dhcp.service 2>/dev/null || true
     echo "j716f-usb-gadget: already UP usb0=172.16.42.1/24 on $UDC"
     exit 0
   fi
@@ -71,8 +76,8 @@ if [ -d "$G/functions/ncm.usb0/os_desc/interface.ncm" ]; then
   echo "WINNCM" > "$G/functions/ncm.usb0/os_desc/interface.ncm/compatible_id"
 fi
 
-ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/"
-ln -s "$G/configs/c.1" "$G/os_desc/"
+ln -sf "$G/functions/ncm.usb0" "$G/configs/c.1/"
+ln -sf "$G/configs/c.1" "$G/os_desc/"
 
 echo "$UDC" > "$G/UDC"
 
@@ -97,5 +102,9 @@ for udev_p in a6f8800.usb a6f8800.usb/a600000.usb 88e3000.phy 88e8000.phy; do
   [ -w "/sys/devices/platform/soc@0/$udev_p/power/control" ] && \
     echo auto > "/sys/devices/platform/soc@0/$udev_p/power/control" 2>/dev/null || true
 done
+
+# Revive DHCP cleanly after OTG host->device re-entry even if previously failed/stopped
+systemctl reset-failed j716f-usb-dhcp.service 2>/dev/null || true
+systemctl --no-block start j716f-usb-dhcp.service 2>/dev/null || true
 
 echo "j716f-usb-gadget: UP usb0=172.16.42.1/24 on $UDC"

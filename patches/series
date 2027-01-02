@@ -16,3 +16,6 @@
 0016-sm8250-p8-audit-es7210-lpass-dwc3-typec.patch
 0017-sm8250-p9-deep-sleep-cxsd-pcie-dw9768.patch
 0018-sm8250-p10-mmc-resume-reliability-and-standby-power.patch
+0019-sm8250-p11-audit-fixes-and-gpu-bw-scaling.patch
+0020-net-scm-clang15-asm-goto-cleanup-workaround.patch
+0021-power-supply-qcom-pm8150b-smb5-qc-and-pd-charger.patch

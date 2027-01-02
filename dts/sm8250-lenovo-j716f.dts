@@ -728,9 +728,48 @@
 &gpu {
 	status = "okay";
 
+	interconnects = <&gem_noc MASTER_GRAPHICS_3D QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>;
+	interconnect-names = "gfx-mem";
+
 	zap-shader {
 		memory-region = <&gpu_mem>;
 		firmware-name = "qcom/sm8250/lenovo/j716f/a650_zap.mbn";
+	};
+};
+
+/*
+ * P11: Stock SM8250-AC LPDDR5 (ddr8) GPU peak memory bandwidth votes (from live_fdt.dts).
+ * Paired with Adreno 650 .bcms (SH0/MC0/ACV), enables dynamic GMU DDR/GEM_NOC scaling
+ * up to 10.69 GB/s while voting 0x40000000 (OFF) in GMU slumber / s2idle.
+ */
+&gpu_opp_table {
+	opp-670000000 {
+		opp-peak-kBps = <10687500>;
+	};
+
+	opp-587000000 {
+		opp-peak-kBps = <10687500>;
+	};
+
+	opp-525000000 {
+		opp-peak-kBps = <6074218>;
+	};
+
+	opp-490000000 {
+		opp-peak-kBps = <6074218>;
+	};
+
+	opp-441600000 {
+		opp-peak-kBps = <6074218>;
+	};
+
+	opp-400000000 {
+		opp-peak-kBps = <6074218>;
+	};
+
+	opp-305000000 {
+		opp-peak-kBps = <1761718>;
 	};
 };
 
@@ -1150,6 +1189,48 @@
 	};
 };
 
+&pm8150b_adc {
+	channel@7 {
+		reg = <ADC5_USB_IN_I>;
+		qcom,pre-scaling = <1 1>;
+		label = "usb_in_i_uv";
+	};
+
+	channel@8 {
+		reg = <ADC5_USB_IN_V_16>;
+		qcom,pre-scaling = <1 16>;
+		label = "usb_in_v_div_16";
+	};
+
+	channel@83 {
+		reg = <ADC5_VPH_PWR>;
+		qcom,pre-scaling = <1 3>;
+		label = "vph_pwr";
+	};
+};
+
+&spmi_bus {
+	pmic@2 {
+		pm8150b_charger: charger@1000 {
+			compatible = "qcom,pm8150b-charger";
+			reg = <0x1000>;
+			interrupts = <0x2 0x13 0x04 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x13 0x06 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "usbin-plugin", "usbin-source-change";
+			io-channels = <&pm8150b_adc ADC5_USB_IN_V_16>,
+				      <&pm8150b_adc ADC5_USB_IN_I>,
+				      <&pm8150b_adc ADC5_CHG_TEMP>;
+			io-channel-names = "usb_in_v", "usb_in_i", "chg_temp";
+			qcom,fv-max-uv = <4400000>;
+			qcom,fcc-max-ua = <4200000>;
+			qcom,usb-icl-max-ua = <2000000>;
+			qcom,pd-max-power-uw = <20000000>;
+			qcom,hvdcp-target-uv = <9800000>;
+			status = "okay";
+		};
+	};
+};
+
 &pm8150b_vbus {
 	regulator-min-microamp = <500000>;
 	regulator-max-microamp = <3000000>;
@@ -1168,7 +1249,7 @@
 		power-role = "dual";
 		data-role = "dual";
 		self-powered;
-		op-sink-microwatt = <10000000>;
+		op-sink-microwatt = <20000000>;
 
 		source-pdos = <PDO_FIXED(5000, 3000,
 					 PDO_FIXED_DUAL_ROLE |
@@ -1179,7 +1260,8 @@
 				       PDO_FIXED_DUAL_ROLE |
 				       PDO_FIXED_USB_COMM |
 				       PDO_FIXED_DATA_SWAP)
-			     PDO_FIXED(9000, 3000, 0)>;
+			     PDO_FIXED(9000, 3000, 0)
+			     PDO_FIXED(12000, 2250, 0)>;
 
 		altmodes {
 			displayport {
@@ -1677,10 +1759,10 @@
 
 		/*
 		 * TB-J716F QCA6390 htnv20.bin carries an empty BD_ADDR tag; supply a
-		 * deterministic Lenovo-prefixed locally-administered address so BlueZ
-		 * brings hci0 out of HCI_UNCONFIGURED/HCI_RAW.
+		 * valid unicast locally-administered address (MSB 0x22: bit0=0 unicast,
+		 * bit1=1 local) so BlueZ brings hci0 out of HCI_UNCONFIGURED/HCI_RAW.
 		 */
-		local-bd-address = [68 50 ed 71 6f 21];
+		local-bd-address = [68 50 ed 71 6f 22];
 	};
 };
 

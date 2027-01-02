@@ -1,0 +1,11 @@
+[Unit]
+Description=TB-J716F SM8250 Multi-Core IRQ Affinity Distribution
+After=multi-user.target systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/j716f-irq-affinity
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

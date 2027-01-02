@@ -1,2 +1,2 @@
-# Allow desktop user to trigger verified one-click OS / Fastboot switching from TB-J716F Control Center
-ubuntu ALL=(root) NOPASSWD: /usr/local/sbin/j716f-switch-slot
+# Allow desktop user to trigger ONLY verified subcommands of TB-J716F Control Center OS switcher
+ubuntu ALL=(root) NOPASSWD: /usr/local/sbin/j716f-switch-slot status, /usr/local/sbin/j716f-switch-slot android, /usr/local/sbin/j716f-switch-slot android --dry-run, /usr/local/sbin/j716f-switch-slot fastboot, /usr/local/sbin/j716f-switch-slot fastboot --dry-run

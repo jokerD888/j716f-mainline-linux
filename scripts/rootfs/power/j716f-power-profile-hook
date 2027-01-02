@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Sync GNOME power-profiles-daemon (balanced / power-saver) to SM8250-AC CPU & GPU DVFS."""
+"""Sync GNOME power-profiles-daemon (balanced / power-saver) & AC state to SM8250-AC
+CPU/GPU DVFS, optional EAS UCLAMP hints (when kernel supports CONFIG_UCLAMP_TASK),
+and QCA6390 Wi-Fi 6 dynamic power_save."""
 
 import glob
 import os
+import shutil
 import subprocess
 import sys
 
@@ -15,10 +18,12 @@ PROFILES = {
     "power-saver": {
         "cpu": {
             0: 1516800,   # Little cores: 1.52 GHz
-            4: 1708800,   # Big cores: 1.71 GHz (saves huge peak power while staying smooth)
+            4: 1708800,   # Big cores: 1.71 GHz
             7: 1804800,   # Prime core: 1.80 GHz
         },
         "gpu_max_hz": 400000000,  # 400 MHz
+        "uclamp_fg_min": 0,
+        "uclamp_bg_max": 40,
     },
     "balanced": {
         "cpu": {
@@ -27,48 +32,106 @@ PROFILES = {
             7: 3187200,   # Prime full SM8250-AC: 3.187 GHz
         },
         "gpu_max_hz": 670000000,  # 670 MHz full
+        "uclamp_fg_min": 25,
+        "uclamp_bg_max": 50,
     },
 }
 
+IW_BIN = shutil.which("iw") or "/usr/sbin/iw"
 
-def write_sysfs(path: str, val: str) -> None:
+
+def write_sysfs(path: str, val: str) -> bool:
     try:
         with open(path, "w", encoding="ascii") as f:
             f.write(val + "\n")
-    except OSError:
-        pass
+        return True
+    except OSError as exc:
+        print(f"Warning writing {path}={val}: {exc}", file=sys.stderr, flush=True)
+        return False
 
 
-def apply_profile(profile: str) -> None:
-    cfg = PROFILES.get(profile, PROFILES["balanced"])
-    for policy, khz in cfg["cpu"].items():
-        base = f"/sys/devices/system/cpu/cpufreq/policy{policy}"
-        if not os.path.isdir(base):
-            continue
+def read_freqs(path: str):
+    with open(path, "r", encoding="ascii") as f:
+        return [int(x) for x in f.read().split()]
+
+
+def apply_wifi_power_save(profile: str, on_battery: bool) -> None:
+    if not os.path.isdir("/sys/class/net/wlp1s0") or not os.path.exists(IW_BIN):
+        return
+    # Low-latency Wi-Fi 6 (2.88ms vs 18.1ms RTT) in balanced or on AC;
+    # keep 802.11 power_save on only when on battery in power-saver.
+    want_ps = "on" if (profile == "power-saver" and on_battery) else "off"
+    try:
+        res = subprocess.run(
+            [IW_BIN, "dev", "wlp1s0", "set", "power_save", want_ps],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if res.returncode == 0:
+            print(f"Set wlp1s0 power_save={want_ps} (profile={profile}, on_battery={on_battery})", flush=True)
+    except Exception as exc:
+        print(f"Warning toggling Wi-Fi power_save: {exc}", file=sys.stderr, flush=True)
+
+
+def apply_uclamp(cfg: dict) -> None:
+    # Graceful no-op unless kernel is built with CONFIG_UCLAMP_TASK_GROUP=y (P11+)
+    sys_bg = "/sys/fs/cgroup/system.slice/cpu.uclamp.max"
+    user_fg = "/sys/fs/cgroup/user.slice/cpu.uclamp.min"
+    if os.path.exists(sys_bg):
+        write_sysfs(sys_bg, f"{cfg['uclamp_bg_max']}.00")
+    if os.path.exists(user_fg):
+        write_sysfs(user_fg, f"{cfg['uclamp_fg_min']}.00")
+
+
+def apply_gpu_cap(gpu_max_hz: int) -> bool:
+    gpu_dirs = glob.glob("/sys/class/devfreq/*gpu*")
+    if not gpu_dirs:
+        return False
+    applied = False
+    for gpu_dir in gpu_dirs:
         try:
-            avail = [int(x) for x in open(f"{base}/scaling_available_frequencies").read().split()]
-            chosen = max([f for f in avail if f <= khz], default=min(avail))
+            avail = read_freqs(f"{gpu_dir}/available_frequencies")
+            chosen = max([f for f in avail if f <= gpu_max_hz], default=min(avail))
         except Exception:
-            chosen = khz
-        write_sysfs(f"{base}/scaling_max_freq", str(chosen))
+            chosen = gpu_max_hz
+        if write_sysfs(f"{gpu_dir}/max_freq", str(chosen)):
+            applied = True
+    return applied
 
-    for gpu_dir in glob.glob("/sys/class/devfreq/*gpu*"):
+
+class PowerProfileHook:
+    def __init__(self, bus: Gio.DBusConnection):
+        self.bus = bus
+        self.profile = "balanced"
+        self.on_battery = True
+        self._gpu_retry_id = 0
+        self._gpu_retries_left = 0
+
+    def query_on_battery(self) -> bool:
         try:
-            avail = [int(x) for x in open(f"{gpu_dir}/available_frequencies").read().split()]
-            chosen = max([f for f in avail if f <= cfg["gpu_max_hz"]], default=min(avail))
+            res = self.bus.call_sync(
+                "org.freedesktop.UPower",
+                "/org/freedesktop/UPower",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant("(ss)", ("org.freedesktop.UPower", "OnBattery")),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            return bool(res.unpack()[0])
         except Exception:
-            chosen = cfg["gpu_max_hz"]
-        write_sysfs(f"{gpu_dir}/max_freq", str(chosen))
+            try:
+                with open("/sys/class/power_supply/bq27541-0/status", "r", encoding="ascii") as f:
+                    return f.read().strip() == "Discharging"
+            except OSError:
+                return True
 
-    print(f"Applied J716F DVFS profile: {profile}", flush=True)
-
-
-def main() -> int:
-    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-
-    def read_and_apply():
+    def query_profile(self) -> str:
         try:
-            res = bus.call_sync(
+            res = self.bus.call_sync(
                 "net.hadess.PowerProfiles",
                 "/net/hadess/PowerProfiles",
                 "org.freedesktop.DBus.Properties",
@@ -79,18 +142,83 @@ def main() -> int:
                 2000,
                 None,
             )
-            prof = res.unpack()[0]
-            apply_profile(prof)
-        except Exception as e:
-            print(f"Warning reading initial profile: {e}", file=sys.stderr, flush=True)
+            return str(res.unpack()[0])
+        except Exception as exc:
+            print(f"Warning reading initial profile: {exc}", file=sys.stderr, flush=True)
+            return self.profile
 
-    def on_signal(_conn, _sender, _path, _iface, _signal, params):
+    def _schedule_gpu_retry(self, gpu_max_hz: int) -> None:
+        if self._gpu_retry_id:
+            GLib.source_remove(self._gpu_retry_id)
+            self._gpu_retry_id = 0
+        self._gpu_retries_left = 20
+
+        def _retry():
+            if apply_gpu_cap(gpu_max_hz):
+                print(f"Applied deferred GPU cap: {gpu_max_hz} Hz (profile={self.profile})", flush=True)
+                self._gpu_retry_id = 0
+                return GLib.SOURCE_REMOVE
+            self._gpu_retries_left -= 1
+            if self._gpu_retries_left <= 0:
+                print("Warning: GPU devfreq node did not appear within retry window", file=sys.stderr, flush=True)
+                self._gpu_retry_id = 0
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        self._gpu_retry_id = GLib.timeout_add_seconds(1, _retry)
+
+    def apply_all(self) -> None:
+        cfg = PROFILES.get(self.profile, PROFILES["balanced"])
+        for policy, khz in cfg["cpu"].items():
+            base = f"/sys/devices/system/cpu/cpufreq/policy{policy}"
+            if not os.path.isdir(base):
+                continue
+            try:
+                avail = read_freqs(f"{base}/scaling_available_frequencies")
+                chosen = max([f for f in avail if f <= khz], default=min(avail))
+            except Exception:
+                chosen = khz
+            write_sysfs(f"{base}/scaling_max_freq", str(chosen))
+
+        if not apply_gpu_cap(cfg["gpu_max_hz"]):
+            print("GPU devfreq not ready yet; scheduling retry...", flush=True)
+            self._schedule_gpu_retry(cfg["gpu_max_hz"])
+
+        apply_uclamp(cfg)
+        apply_wifi_power_save(self.profile, self.on_battery)
+        print(f"Applied J716F DVFS profile: {self.profile}", flush=True)
+
+
+def main() -> int:
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    hook = PowerProfileHook(bus)
+
+    def on_profile_signal(_conn, _sender, _path, _iface, _signal, params):
         try:
             _, changed, _ = params.unpack()
             if "ActiveProfile" in changed:
-                apply_profile(changed["ActiveProfile"])
-        except Exception as e:
-            print(f"Signal error: {e}", file=sys.stderr, flush=True)
+                hook.profile = str(changed["ActiveProfile"])
+                hook.apply_all()
+        except Exception as exc:
+            print(f"Profile signal error: {exc}", file=sys.stderr, flush=True)
+
+    def on_upower_signal(_conn, _sender, _path, _iface, _signal, params):
+        try:
+            _, changed, _ = params.unpack()
+            if "OnBattery" in changed:
+                hook.on_battery = bool(changed["OnBattery"])
+                apply_wifi_power_save(hook.profile, hook.on_battery)
+        except Exception as exc:
+            print(f"UPower signal error: {exc}", file=sys.stderr, flush=True)
+
+    def on_sleep_signal(_conn, _sender, _path, _iface, _signal, params):
+        try:
+            (about_to_suspend,) = params.unpack()
+            if not about_to_suspend:
+                hook.on_battery = hook.query_on_battery()
+                hook.apply_all()
+        except Exception as exc:
+            print(f"Sleep signal error: {exc}", file=sys.stderr, flush=True)
 
     bus.signal_subscribe(
         "net.hadess.PowerProfiles",
@@ -99,9 +227,30 @@ def main() -> int:
         "/net/hadess/PowerProfiles",
         None,
         Gio.DBusSignalFlags.NONE,
-        on_signal,
+        on_profile_signal,
     )
-    read_and_apply()
+    bus.signal_subscribe(
+        "org.freedesktop.UPower",
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        "/org/freedesktop/UPower",
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_upower_signal,
+    )
+    bus.signal_subscribe(
+        "org.freedesktop.login1",
+        "org.freedesktop.login1.Manager",
+        "PrepareForSleep",
+        "/org/freedesktop/login1",
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_sleep_signal,
+    )
+
+    hook.on_battery = hook.query_on_battery()
+    hook.profile = hook.query_profile()
+    hook.apply_all()
     GLib.MainLoop().run()
     return 0
 

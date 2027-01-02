@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build ARM64 P1 switch_root + USB CDC NCM rescue initramfs.
-# Boots LABEL=ubuntu-root via switch_root by default; falls back to P0-style
-# USB CDC NCM (172.16.42.1/24) + Dropbear SSH rescue shell with sfdisk,
-# mke2fs, e2fsck, mkfs.fat, blkid, and GNU tar if LABEL=ubuntu-root is absent
-# or j716f.rescue=1 is set.
-# Output: out/initramfs-p1.cpio.gz (must stay compact so boot-p1.img < 40 MiB).
+# Build ARM64 P1/P11 switch_root + USB CDC NCM rescue initramfs (Ubuntu 24.04 Noble).
+# Smart root resolution:
+#   1. If cmdline specifies root=..., honor it.
+#   2. Otherwise prefer internal UFS 3.1 PARTLABEL=ubuntu_rootfs (F2FS LZ4 or ext4),
+#      falling back seamlessly to external microSD LABEL=ubuntu-root (ext4 or F2FS).
+#   3. Falls back to USB CDC NCM (172.16.42.1/24) + Dropbear SSH rescue shell with
+#      sfdisk, sgdisk, mke2fs, e2fsck 1.47+, mkfs.f2fs, fsck.f2fs, mkfs.fat, blkid, GNU tar
+#      if no rootfs is found or j716f.rescue=1 is set.
+# Output: out/initramfs-p1.cpio.gz (compact so boot.img < 40 MiB).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_WIN="${REPO_WIN:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 BUILD_ROOT="${BUILD_ROOT:-$HOME/work/j716f-build}"
-WORK="$BUILD_ROOT/initramfs/p1"
-DEBS="$BUILD_ROOT/initramfs/debs"
+WORK="$BUILD_ROOT/initramfs/p1-noble"
+DEBS="$BUILD_ROOT/initramfs/debs-noble"
 ROOTFS="$WORK/rootfs"
 OUT_CPIO="$REPO_WIN/out/initramfs-p1.cpio.gz"
 
 MIRROR="https://ports.ubuntu.com/ubuntu-ports"
-DIST="jammy"
+DIST="noble"
 
 # Auto-detect local WSL proxy (Clash etc.) for curl if not already exported
 if [ -z "${https_proxy:-${HTTPS_PROXY:-}}" ]; then
@@ -64,11 +67,13 @@ download_deb() {
   echo "$DEBS/$base"
 }
 
-echo "=== [2/5] Downloading ARM64 packages for P1 initramfs ==="
+echo "=== [2/5] Downloading Ubuntu $DIST ARM64 packages (e2fsprogs 1.47 + f2fs-tools + gdisk) ==="
 PKGS=(
   busybox-static
   dropbear-bin
   e2fsprogs
+  f2fs-tools
+  gdisk
   util-linux
   fdisk
   dosfstools
@@ -79,7 +84,7 @@ PKGS=(
   libtommath1
   libtomcrypt1
   libgmp10
-  libext2fs2
+  libext2fs2t64
   libcom-err2
   libblkid1
   libuuid1
@@ -87,10 +92,15 @@ PKGS=(
   libsmartcols1
   libmount1
   libtinfo6
-  libreadline8
+  libreadline8t64
   libacl1
   libselinux1
   libpcre2-8-0
+  liblz4-1
+  liblzo2-2
+  libstdc++6
+  libgcc-s1
+  libpopt0
 )
 
 DEB_FILES=()
@@ -111,7 +121,11 @@ mkdir -p "$ROOTFS"/{bin,sbin,usr/bin,usr/sbin,lib,lib/aarch64-linux-gnu,etc/drop
 chmod 1777 "$ROOTFS/tmp"
 
 # Install busybox-static and applets
-cp -a "$STAGE/bin/busybox" "$ROOTFS/bin/busybox"
+if [ -f "$STAGE/usr/bin/busybox" ]; then
+  cp -a "$STAGE/usr/bin/busybox" "$ROOTFS/bin/busybox"
+else
+  cp -a "$STAGE/bin/busybox" "$ROOTFS/bin/busybox"
+fi
 chmod 0755 "$ROOTFS/bin/busybox"
 for cmd in sh ash ls cat cp mv rm mkdir rmdir ln chmod chown mount umount \
            ip ifconfig route ping udhcpd dmesg ps top kill sleep grep egrep \
@@ -133,9 +147,10 @@ ln -sf ../bin/busybox "$ROOTFS/sbin/ifconfig"
 # Helper to copy binary from /bin, /sbin, /usr/bin, or /usr/sbin in stage
 copy_bin() {
   local name="$1" dst="$2"
-  for d in bin sbin usr/bin usr/sbin; do
+  for d in usr/sbin usr/bin sbin bin; do
     if [ -f "$STAGE/$d/$name" ] || [ -L "$STAGE/$d/$name" ]; then
-      cp -a "$STAGE/$d/$name" "$ROOTFS/$dst"
+      cp -aL "$STAGE/$d/$name" "$ROOTFS/$dst"
+      chmod 0755 "$ROOTFS/$dst"
       return 0
     fi
   done
@@ -146,37 +161,41 @@ copy_bin() {
 # Dropbear SSH
 copy_bin dropbear usr/sbin/dropbear
 copy_bin dropbearkey usr/bin/dropbearkey
-chmod 0755 "$ROOTFS/usr/sbin/dropbear" "$ROOTFS/usr/bin/dropbearkey"
 
-# Storage / switch_root / deploy tools
+# Storage / switch_root / UFS GPT / F2FS / ext4 deploy tools
 copy_bin blkid sbin/blkid
 copy_bin e2fsck sbin/e2fsck
 ln -sf e2fsck "$ROOTFS/sbin/fsck.ext4"
 copy_bin mke2fs sbin/mke2fs
 ln -sf mke2fs "$ROOTFS/sbin/mkfs.ext4"
 copy_bin tune2fs sbin/tune2fs
+copy_bin fsck.f2fs sbin/fsck.f2fs
+copy_bin mkfs.f2fs sbin/mkfs.f2fs
 copy_bin sfdisk sbin/sfdisk
+copy_bin sgdisk sbin/sgdisk
 copy_bin mkfs.fat sbin/mkfs.fat
 ln -sf mkfs.fat "$ROOTFS/sbin/mkfs.vfat"
 copy_bin tar bin/tar
-chmod 0755 "$ROOTFS/sbin/blkid" "$ROOTFS/sbin/e2fsck" "$ROOTFS/sbin/mke2fs" \
-           "$ROOTFS/sbin/tune2fs" "$ROOTFS/sbin/sfdisk" "$ROOTFS/sbin/mkfs.fat" \
-           "$ROOTFS/bin/tar"
 
-# Dynamic loader
-if [ -e "$STAGE/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" ]; then
-  cp -a "$STAGE/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" "$ROOTFS/lib/aarch64-linux-gnu/"
-  ln -sf aarch64-linux-gnu/ld-linux-aarch64.so.1 "$ROOTFS/lib/ld-linux-aarch64.so.1"
-elif [ -e "$STAGE/lib/ld-linux-aarch64.so.1" ]; then
-  cp -a "$STAGE/lib/ld-linux-aarch64.so.1" "$ROOTFS/lib/"
-fi
+# Dynamic loader (Noble usr-merged paths)
+for ld in "$STAGE/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" \
+          "$STAGE/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" \
+          "$STAGE/lib/ld-linux-aarch64.so.1"; do
+  if [ -e "$ld" ]; then
+    cp -aL "$ld" "$ROOTFS/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+    ln -sf aarch64-linux-gnu/ld-linux-aarch64.so.1 "$ROOTFS/lib/ld-linux-aarch64.so.1"
+    break
+  fi
+done
 
 # Copy needed shared libraries
 for pat in "libc.so*" "libcrypt.so*" "libz.so*" "libtommath.so*" "libtomcrypt.so*" \
            "libgmp.so*" "libutil.so*" "libnss_files.so*" "libm.so*" "ld-*.so*" \
            "libext2fs.so*" "libe2p.so*" "libcom_err.so*" "libblkid.so*" "libuuid.so*" \
            "libfdisk.so*" "libsmartcols.so*" "libmount.so*" "libtinfo.so*" "libreadline.so*" \
-           "libacl.so*" "libselinux.so*" "libpcre2-8.so*" "libdl.so*" "libpthread.so*" "librt.so*"; do
+           "libacl.so*" "libselinux.so*" "libpcre2-8.so*" "libdl.so*" "libpthread.so*" "librt.so*" \
+           "libf2fs.so*" "libf2fs_format.so*" "liblz4.so*" "liblzo2.so*" \
+           "libstdc++.so*" "libgcc_s.so*" "libpopt.so*"; do
   for f in "$STAGE"/lib/aarch64-linux-gnu/$pat "$STAGE"/usr/lib/aarch64-linux-gnu/$pat; do
     if [ -e "$f" ] || [ -L "$f" ]; then
       cp -a "$f" "$ROOTFS/lib/aarch64-linux-gnu/"
@@ -190,7 +209,10 @@ qemu-aarch64-static -L "$ROOTFS" "$ROOTFS/usr/sbin/dropbear" -V
 qemu-aarch64-static -L "$ROOTFS" "$ROOTFS/sbin/blkid" -V
 qemu-aarch64-static -L "$ROOTFS" "$ROOTFS/sbin/e2fsck" -V 2>&1 | sed -n '1,1p'
 qemu-aarch64-static -L "$ROOTFS" "$ROOTFS/sbin/mke2fs" -V 2>&1 | sed -n '1,1p'
+qemu-aarch64-static -L "$ROOTFS" "$ROOTFS/sbin/fsck.f2fs" -V 2>&1 | sed -n '1,1p'
+qemu-aarch64-static -L "$ROOTFS" "$ROOTFS/sbin/mkfs.f2fs" -V 2>&1 | sed -n '1,1p'
 qemu-aarch64-static -L "$ROOTFS" "$ROOTFS/sbin/sfdisk" -v
+qemu-aarch64-static -L "$ROOTFS" "$ROOTFS/sbin/sgdisk" --version | sed -n '1,1p'
 qemu-aarch64-static -L "$ROOTFS" "$ROOTFS/sbin/mkfs.fat" --help 2>&1 | sed -n '1,1p' || true
 qemu-aarch64-static -L "$ROOTFS" "$ROOTFS/bin/tar" --version | sed -n '1,1p'
 
@@ -208,13 +230,13 @@ chmod 0600 "$ROOTFS/etc/dropbear"/dropbear_*_host_key
 
 # System accounts & configs for rescue shell
 cat > "$ROOTFS/etc/passwd" << 'EOF'
-root::0:0:root:/root:/bin/sh
+root:x:0:0:root:/root:/bin/sh
 EOF
 cat > "$ROOTFS/etc/group" << 'EOF'
 root:x:0:
 EOF
 cat > "$ROOTFS/etc/shadow" << 'EOF'
-root::0:0:99999:7:::
+root:*:0:0:99999:7:::
 EOF
 chmod 0600 "$ROOTFS/etc/shadow"
 cat > "$ROOTFS/etc/shells" << 'EOF'
@@ -256,7 +278,7 @@ done
 chmod 0700 "$ROOTFS/root" "$ROOTFS/root/.ssh"
 chmod 0600 "$AUTH_KEYS"
 
-# Create /init: try switch_root to LABEL=ubuntu-root first, else fall back to USB CDC NCM rescue shell
+# Create /init: NEVER enable set -e in PID 1 so rescue fallback cannot panic the kernel!
 cat > "$ROOTFS/init" << 'EOF'
 #!/bin/sh
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
@@ -273,7 +295,7 @@ log() {
   echo "[j716f-init] $*"
 }
 
-ROOT_SPEC="LABEL=ubuntu-root"
+ROOT_SPEC="auto"
 FORCE_RESCUE=0
 CMDLINE="$(cat /proc/cmdline 2>/dev/null || true)"
 for arg in $CMDLINE; do
@@ -283,22 +305,38 @@ for arg in $CMDLINE; do
   esac
 done
 
-log "TB-J716F P1 Initramfs | kernel $(uname -r) | target=$ROOT_SPEC"
+log "TB-J716F Noble Initramfs | kernel $(uname -r) | target=$ROOT_SPEC"
 
-resolve_root() {
-  case "$ROOT_SPEC" in
+resolve_one() {
+  case "$1" in
+    PARTLABEL=*)
+      /sbin/blkid -t "PARTLABEL=${1#PARTLABEL=}" -o device 2>/dev/null | head -n 1
+      ;;
     LABEL=*)
-      /sbin/blkid -t "LABEL=${ROOT_SPEC#LABEL=}" -o device 2>/dev/null | head -n 1
+      /sbin/blkid -t "LABEL=${1#LABEL=}" -o device 2>/dev/null | head -n 1
       ;;
     UUID=*)
-      /sbin/blkid -t "UUID=${ROOT_SPEC#UUID=}" -o device 2>/dev/null | head -n 1
+      /sbin/blkid -t "UUID=${1#UUID=}" -o device 2>/dev/null | head -n 1
       ;;
     /dev/*)
-      [ -b "$ROOT_SPEC" ] && echo "$ROOT_SPEC"
-      ;;
-    *)
+      [ -b "$1" ] && echo "$1"
       ;;
   esac
+}
+
+resolve_root() {
+  if [ "$ROOT_SPEC" != "auto" ]; then
+    resolve_one "$ROOT_SPEC"
+    return
+  fi
+  # Priority 1: Internal UFS 3.1 Linux partition (PARTLABEL=ubuntu_rootfs)
+  dev="$(resolve_one "PARTLABEL=ubuntu_rootfs" || true)"
+  if [ -n "$dev" ] && [ -b "$dev" ]; then
+    echo "$dev"
+    return
+  fi
+  # Priority 2: External microSD Ubuntu rootfs (LABEL=ubuntu-root)
+  resolve_one "LABEL=ubuntu-root" || true
 }
 
 if [ "$FORCE_RESCUE" -eq 0 ]; then
@@ -313,14 +351,40 @@ if [ "$FORCE_RESCUE" -eq 0 ]; then
   done
 
   if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
-    log "Found rootfs device: $ROOT_DEV"
-    set +e
-    /sbin/e2fsck -p "$ROOT_DEV" > /dev/kmsg 2>&1
-    FSCK_RC=$?
-    set -e
-    log "e2fsck exit code: $FSCK_RC"
-    if [ "$FSCK_RC" -le 2 ]; then
-      if mount -t ext4 -o rw,noatime "$ROOT_DEV" /newroot; then
+    FSTYPE="$(/sbin/blkid -s TYPE -o value "$ROOT_DEV" 2>/dev/null || echo ext4)"
+    log "Found rootfs device: $ROOT_DEV (fs=$FSTYPE)"
+
+    FSCK_OK=0
+    if [ "$FSTYPE" = "f2fs" ]; then
+      /sbin/fsck.f2fs -p "$ROOT_DEV" > /dev/kmsg 2>&1
+      FSCK_RC=$?
+      log "fsck.f2fs exit code: $FSCK_RC"
+      [ "$FSCK_RC" -le 1 ] && FSCK_OK=1
+    else
+      /sbin/e2fsck -p "$ROOT_DEV" > /dev/kmsg 2>&1
+      FSCK_RC=$?
+      log "e2fsck exit code: $FSCK_RC"
+      [ "$FSCK_RC" -le 2 ] && FSCK_OK=1
+    fi
+
+    if [ "$FSCK_OK" -eq 1 ]; then
+      MOUNT_OK=0
+      if [ "$FSTYPE" = "f2fs" ]; then
+        case "$ROOT_DEV" in
+          /dev/mmcblk*)
+            # BH201 SD 3.0 rejects CMD38 discard (-84); mount F2FS nodiscard on microSD
+            mount -t f2fs -o rw,noatime,lazytime,nodiscard,atgc,compress_algorithm=lz4 "$ROOT_DEV" /newroot && MOUNT_OK=1
+            ;;
+          *)
+            # Internal UFS 3.1 / USB3 SSD supports full async discard + LZ4 compression
+            mount -t f2fs -o rw,noatime,lazytime,discard,atgc,compress_algorithm=lz4 "$ROOT_DEV" /newroot && MOUNT_OK=1
+            ;;
+        esac
+      else
+        mount -t ext4 -o rw,noatime "$ROOT_DEV" /newroot && MOUNT_OK=1
+      fi
+
+      if [ "$MOUNT_OK" -eq 1 ]; then
         INIT_BIN=""
         if [ -x /newroot/lib/systemd/systemd ] || [ -L /newroot/sbin/init ] || [ -x /newroot/sbin/init ]; then
           INIT_BIN="/sbin/init"
@@ -328,7 +392,7 @@ if [ "$FORCE_RESCUE" -eq 0 ]; then
           INIT_BIN="/usr/lib/systemd/systemd"
         fi
         if [ -n "$INIT_BIN" ]; then
-          log "Switching root to $ROOT_DEV ($INIT_BIN)..."
+          log "Switching root to $ROOT_DEV ($FSTYPE, $INIT_BIN)..."
           mkdir -p /newroot/dev /newroot/proc /newroot/sys /newroot/run
           mount --move /dev /newroot/dev
           mount --move /proc /newroot/proc
@@ -340,22 +404,22 @@ if [ "$FORCE_RESCUE" -eq 0 ]; then
           umount /newroot || true
         fi
       else
-        log "ERROR: failed to mount $ROOT_DEV as ext4 -> rescue."
+        log "ERROR: failed to mount $ROOT_DEV ($FSTYPE) -> rescue."
       fi
     else
-      log "ERROR: e2fsck reported serious errors (rc=$FSCK_RC) -> rescue."
+      log "ERROR: fsck reported serious errors (rc=$FSCK_RC) -> rescue."
     fi
   else
-    log "Rootfs ($ROOT_SPEC) not found after 8s -> entering P1 USB CDC NCM rescue shell."
+    log "Rootfs ($ROOT_SPEC) not found after 8s -> entering USB CDC NCM rescue shell."
   fi
 else
-  log "Rescue mode forced via cmdline -> entering P1 USB CDC NCM rescue shell."
+  log "Rescue mode forced via cmdline -> entering USB CDC NCM rescue shell."
 fi
 
-# === Fallback: P1 USB CDC NCM + Dropbear SSH Rescue Shell ===
+# === Fallback: USB CDC NCM + Dropbear SSH Rescue Shell ===
 mkdir -p /dev/pts /dev/shm /tmp /sys/fs/pstore
-mount -t devpts devpts /dev/pts
-mount -t tmpfs tmpfs /tmp
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
 mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
 mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
@@ -365,11 +429,11 @@ hostname j716f-rescue
 if [ -c /dev/tty0 ]; then
   printf '\033[2J\033[H' > /dev/tty0 2>/dev/null || true
 fi
-log "========================================================"
-log " Lenovo TB-J716F P1 Rescue Shell (Ubuntu rootfs not booted)"
+log "============================================================"
+log " Lenovo TB-J716F Rescue Shell (Noble e2fsck + F2FS + sgdisk)"
 log " Kernel: $(uname -r) ($(uname -m))"
-log " Tools : sfdisk, mkfs.ext4, mkfs.vfat, e2fsck, blkid, GNU tar"
-log "========================================================"
+log " Tools : sgdisk, sfdisk, mkfs.f2fs, fsck.f2fs, mkfs.ext4, e2fsck, tar"
+log "============================================================"
 
 PSTORE_FILES="$(ls -A /sys/fs/pstore 2>/dev/null || true)"
 if [ -n "$PSTORE_FILES" ]; then
@@ -393,6 +457,7 @@ if [ -n "$UDC" ]; then
   echo 0x0104 > "$G/idProduct"
   echo 0x0100 > "$G/bcdDevice"
   echo 0x0200 > "$G/bcdUSB"
+  echo high-speed > "$G/max_speed" 2>/dev/null || true
   echo 0xEF > "$G/bDeviceClass"
   echo 0x02 > "$G/bDeviceSubClass"
   echo 0x01 > "$G/bDeviceProtocol"
@@ -417,8 +482,8 @@ if [ -n "$UDC" ]; then
     echo "WINNCM" > "$G/functions/ncm.usb0/os_desc/interface.ncm/compatible_id"
   fi
 
-  ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/"
-  ln -s "$G/configs/c.1" "$G/os_desc/"
+  ln -sf "$G/functions/ncm.usb0" "$G/configs/c.1/"
+  ln -sf "$G/configs/c.1" "$G/os_desc/"
 
   echo "$UDC" > "$G/UDC"
 
@@ -441,7 +506,13 @@ else
   log "ERROR: No USB UDC appeared!"
 fi
 
-/usr/sbin/dropbear -r /etc/dropbear/dropbear_ed25519_host_key -r /etc/dropbear/dropbear_rsa_host_key -E -B -p 22 2>/tmp/dropbear.log &
+DROPBEAR_OPTS="-E -p 22"
+if [ -s /root/.ssh/authorized_keys ]; then
+  DROPBEAR_OPTS="$DROPBEAR_OPTS -s"
+else
+  DROPBEAR_OPTS="$DROPBEAR_OPTS -B"
+fi
+/usr/sbin/dropbear -r /etc/dropbear/dropbear_ed25519_host_key -r /etc/dropbear/dropbear_rsa_host_key $DROPBEAR_OPTS 2>/tmp/dropbear.log &
 log "Rescue Dropbear SSH started on 172.16.42.1:22 (ssh root@172.16.42.1)"
 log "Block devices: $(ls /dev/sd* /dev/mmc* 2>/dev/null | tr '\n' ' ')"
 
@@ -455,6 +526,6 @@ done
 EOF
 chmod 0755 "$ROOTFS/init"
 
-echo "=== [5/5] Packing P1 initramfs CPIO (root:root) -> $OUT_CPIO ==="
+echo "=== [5/5] Packing Noble initramfs CPIO (root:root) -> $OUT_CPIO ==="
 (cd "$ROOTFS" && find . -print0 | cpio --null -ov --format=newc -R 0:0 2>/dev/null | gzip -9 > "$OUT_CPIO")
 ls -lh "$OUT_CPIO"

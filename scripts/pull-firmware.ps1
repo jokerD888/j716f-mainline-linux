@@ -21,16 +21,18 @@ function Pull-RemoteFile {
     param([string]$RemotePath, [string]$LocalPath)
     $parent = Split-Path -Parent $LocalPath
     New-Item -ItemType Directory -Force -Path $parent | Out-Null
-    Start-Process -FilePath $Adb -ArgumentList 'exec-out', "su -c `"cat '$RemotePath'`"" -RedirectStandardOutput $LocalPath -NoNewWindow -Wait | Out-Null
-    $len = (Get-Item $LocalPath).Length
-    if ($len -eq 0) {
-        Write-Warning "Empty file pulled: $RemotePath"
+    $proc = Start-Process -FilePath $Adb -ArgumentList 'exec-out', "su -c `"cat '$RemotePath'`"" -RedirectStandardOutput $LocalPath -NoNewWindow -Wait -PassThru
+    $len = if (Test-Path $LocalPath) { (Get-Item $LocalPath).Length } else { 0 }
+    if ($proc.ExitCode -ne 0 -or $len -eq 0) {
+        Write-Warning "Failed or empty pull (exit=$($proc.ExitCode)): $RemotePath"
+        if ($len -eq 0 -and (Test-Path $LocalPath)) { Remove-Item -Force $LocalPath }
     } else {
         Write-Host ("  [OK] {0} ({1:N0} bytes)" -f $RemotePath, $len)
     }
 }
 
 Write-Host "=== 1. GPU Firmware (Adreno 650) ===" -ForegroundColor Cyan
+Write-Host "  NOTE: Android 11 a650_sqe.fw is incompatible with Mesa 25.x; use upstream linux-firmware v274 a650_sqe.fw on Linux." -ForegroundColor Yellow
 foreach ($f in @("a650_sqe.fw", "a650_gmu.bin", "a650_zap.mdt", "a650_zap.b00", "a650_zap.b01", "a650_zap.b02", "a650_zap.elf")) {
     Pull-RemoteFile "/vendor/firmware/$f" "$FwRoot\qcom\$f"
 }
@@ -66,12 +68,13 @@ foreach ($remote in $subsysFiles) {
     Pull-RemoteFile $r (Join-Path $rawDir $name)
 }
 
-Write-Host "=== 7. Generating SHA-256 Manifest ===" -ForegroundColor Cyan
+Write-Host "=== 7. Generating SHA-256 Manifest (UTF-8 no-BOM LF) ===" -ForegroundColor Cyan
 $manifest = Join-Path $FwRoot "SHA256SUMS.txt"
-Get-ChildItem -Recurse -File $FwRoot | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object FullName | ForEach-Object {
+$lines = Get-ChildItem -Recurse -File $FwRoot | Where-Object { $_.Name -ne "SHA256SUMS.txt" -and $_.Length -gt 0 } | Sort-Object FullName | ForEach-Object {
     $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
     $rel = $_.FullName.Substring($FwRoot.Length + 1).Replace("\", "/")
     "$h  $rel"
-} | Out-File -Encoding utf8 $manifest
+}
+[IO.File]::WriteAllText($manifest, (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "Firmware extraction complete! Manifest: $manifest" -ForegroundColor Green

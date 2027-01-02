@@ -120,11 +120,11 @@ chroot "$ROOTFS" /usr/bin/env -i \
   /bin/bash -euo pipefail -c '
     apt-get update
     apt-get install -y --no-install-recommends \
-      systemd systemd-sysv systemd-resolved udev dbus locales tzdata \
-      openssh-server sudo \
+      systemd systemd-sysv systemd-resolved systemd-timesyncd udev dbus locales tzdata \
+      openssh-server sudo python3 python3-pyudev python3-gi iw \
       iproute2 iputils-ping dnsmasq-base net-tools ca-certificates curl \
       kmod i2c-tools hdparm usbutils pciutils evtest util-linux \
-      e2fsprogs dosfstools parted \
+      e2fsprogs f2fs-tools dosfstools parted \
       vim-tiny less htop bash-completion zstd file psmisc lsof
     locale-gen en_US.UTF-8
     update-locale LANG=en_US.UTF-8
@@ -175,10 +175,14 @@ chroot "$ROOTFS" /bin/bash -euo pipefail -c '
   echo "ubuntu:ubuntu" | chpasswd
   echo "root:j716f" | chpasswd
 '
-cat > "$ROOTFS/etc/sudoers.d/90-ubuntu-nopasswd" << 'EOF'
+# Keep least-privilege sudo by default (only 91-j716f-switch-slot is passwordless).
+# Set J716F_ALLOW_NOPASSWD=1 explicitly only for local bringup/dev images.
+if [ "${J716F_ALLOW_NOPASSWD:-0}" = "1" ]; then
+  cat > "$ROOTFS/etc/sudoers.d/90-ubuntu-nopasswd" << 'EOF'
 ubuntu ALL=(ALL) NOPASSWD:ALL
 EOF
-chmod 0440 "$ROOTFS/etc/sudoers.d/90-ubuntu-nopasswd"
+  chmod 0440 "$ROOTFS/etc/sudoers.d/90-ubuntu-nopasswd"
+fi
 
 # Install user's SSH public keys into both root and ubuntu
 mkdir -p "$ROOTFS/root/.ssh" "$ROOTFS/home/ubuntu/.ssh"
@@ -270,18 +274,28 @@ bash "$REPO_WIN/scripts/install-rootfs-overlays.sh" "$ROOTFS"
 chroot "$ROOTFS" /bin/bash -euo pipefail -c '
   /usr/sbin/dnsmasq --test --interface=usb0 --bind-interfaces --port=0 --dhcp-range=172.16.42.2,172.16.42.10,255.255.255.0,12h --dhcp-option=3 --dhcp-option=6 --dhcp-leasefile=/run/j716f-usb-dhcp.leases --pid-file=
   sshd -t
+  visudo -cf /etc/sudoers.d/91-j716f-switch-slot
+  ldconfig
+  systemd-hwdb update 2>/dev/null || true
+  dconf update 2>/dev/null || true
   systemctl enable j716f-usb-gadget.service
   systemctl enable j716f-usb-dhcp.service
   systemctl enable j716f-zram.service
   systemctl enable j716f-mark-boot-successful.service
   systemctl enable j716f-kbd-rebind.service
+  systemctl enable j716f-kbd-dock.service
   systemctl enable j716f-power-profile-hook.service
+  systemctl enable j716f-irq-affinity.service
+  systemctl enable hexagonrpcd-sdsp.service
+  systemctl enable systemd-timesyncd.service 2>/dev/null || true
+  systemctl enable earlyoom.service 2>/dev/null || true
   # Ubuntu 24.04 defaults to ssh.socket; switch cleanly to always-on ssh.service
   systemctl disable ssh.socket 2>/dev/null || true
   systemctl mask ssh.socket 2>/dev/null || true
   systemctl enable ssh.service
   systemctl mask systemd-networkd-wait-online.service NetworkManager-wait-online.service 2>/dev/null || true
   systemctl mask apt-daily.timer apt-daily-upgrade.timer fstrim.timer fwupd.service fwupd-refresh.timer 2>/dev/null || true
+  systemctl mask apport.service e2scrub_reap.service gnome-remote-desktop.service colord.service unattended-upgrades.service 2>/dev/null || true
 '
 
 # Clean up build-time artifacts before archiving

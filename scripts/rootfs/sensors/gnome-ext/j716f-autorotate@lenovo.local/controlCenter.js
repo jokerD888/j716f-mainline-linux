@@ -63,56 +63,59 @@ function makeSparkline(width, height, getSeriesFn) {
     });
     area.connect('repaint', da => {
         const cr = da.get_context();
-        const [w, h] = da.get_surface_size();
-        const seriesList = getSeriesFn();
-        const padX = 4;
-        const padY = 5;
-        const innerW = Math.max(1, w - padX * 2);
-        const innerH = Math.max(1, h - padY * 2);
+        try {
+            const [w, h] = da.get_surface_size();
+            const seriesList = getSeriesFn();
+            const padX = 4;
+            const padY = 5;
+            const innerW = Math.max(1, w - padX * 2);
+            const innerH = Math.max(1, h - padY * 2);
 
-        // Subtle mid guide line
-        cr.setSourceRGBA(1, 1, 1, 0.08);
-        cr.setLineWidth(1);
-        cr.moveTo(padX, Math.round(h / 2) + 0.5);
-        cr.lineTo(w - padX, Math.round(h / 2) + 0.5);
-        cr.stroke();
-
-        for (const s of seriesList) {
-            const pts = s.data || [];
-            if (pts.length < 2)
-                continue;
-            const maxVal = Math.max(s.minScale || 1, ...pts);
-            const stepX = innerW / (pts.length - 1);
-
-            const coords = pts.map((v, i) => ({
-                x: padX + i * stepX,
-                y: padY + innerH * (1 - Math.max(0, Math.min(1, v / maxVal))),
-            }));
-
-            // Soft area fill under curve
-            if (s.fillAlpha > 0) {
-                cr.moveTo(coords[0].x, h - padY);
-                for (const p of coords)
-                    cr.lineTo(p.x, p.y);
-                cr.lineTo(coords[coords.length - 1].x, h - padY);
-                cr.closePath();
-                cr.setSourceRGBA(s.r, s.g, s.b, s.fillAlpha);
-                cr.fill();
-            }
-
-            // Crisp curve line
-            cr.moveTo(coords[0].x, coords[0].y);
-            for (let i = 1; i < coords.length; i++) {
-                const prev = coords[i - 1];
-                const cur = coords[i];
-                const midX = (prev.x + cur.x) / 2;
-                cr.curveTo(midX, prev.y, midX, cur.y, cur.x, cur.y);
-            }
-            cr.setSourceRGBA(s.r, s.g, s.b, 0.96);
-            cr.setLineWidth(1.8);
+            // Subtle mid guide line
+            cr.setSourceRGBA(1, 1, 1, 0.08);
+            cr.setLineWidth(1);
+            cr.moveTo(padX, Math.round(h / 2) + 0.5);
+            cr.lineTo(w - padX, Math.round(h / 2) + 0.5);
             cr.stroke();
+
+            for (const s of seriesList) {
+                const pts = s.data || [];
+                if (pts.length < 2)
+                    continue;
+                const maxVal = Math.max(s.minScale || 1, ...pts);
+                const stepX = innerW / (pts.length - 1);
+
+                const coords = pts.map((v, i) => ({
+                    x: padX + i * stepX,
+                    y: padY + innerH * (1 - Math.max(0, Math.min(1, v / maxVal))),
+                }));
+
+                // Soft area fill under curve
+                if (s.fillAlpha > 0) {
+                    cr.moveTo(coords[0].x, h - padY);
+                    for (const p of coords)
+                        cr.lineTo(p.x, p.y);
+                    cr.lineTo(coords[coords.length - 1].x, h - padY);
+                    cr.closePath();
+                    cr.setSourceRGBA(s.r, s.g, s.b, s.fillAlpha);
+                    cr.fill();
+                }
+
+                // Crisp curve line
+                cr.moveTo(coords[0].x, coords[0].y);
+                for (let i = 1; i < coords.length; i++) {
+                    const prev = coords[i - 1];
+                    const cur = coords[i];
+                    const midX = (prev.x + cur.x) / 2;
+                    cr.curveTo(midX, prev.y, midX, cur.y, cur.x, cur.y);
+                }
+                cr.setSourceRGBA(s.r, s.g, s.b, 0.96);
+                cr.setLineWidth(1.8);
+                cr.stroke();
+            }
+        } finally {
+            cr.$dispose();
         }
-        cr.$dispose();
     });
     return area;
 }
@@ -130,10 +133,16 @@ function makeProgressBar() {
     track.add_child(fill);
     let lastFrac = 0.05;
     let lastLevel = 'ok';
+    let lastWidth = -1;
     const applyWidth = () => {
         const trackW = track.get_width();
-        if (trackW > 4)
-            fill.set_width(Math.max(6, Math.round(trackW * lastFrac)));
+        if (trackW > 4) {
+            const targetW = Math.max(6, Math.round(trackW * lastFrac));
+            if (targetW !== lastWidth) {
+                lastWidth = targetW;
+                fill.set_width(targetW);
+            }
+        }
     };
     track.connect('notify::allocation', applyWidth);
     return {
@@ -209,13 +218,19 @@ class J716FControlCenter extends PanelMenu.Button {
         super._init(0.5, 'TB-J716F Control Center', false);
 
         this._collector = new TelemetryCollector();
+        this._cancellable = new Gio.Cancellable();
+        this._destroyed = false;
         this._pollId = 0;
         this._panelNetId = 0;
+        this._idleLayoutId = 0;
         this._powerSaveMode = 0;
         this._powerSaveSubId = 0;
         this._profileSubId = 0;
         this._detailsExpanded = true;
         this._inhibitCookie = 0;
+        this._inhibitPending = false;
+        this._refreshInFlight = false;
+        this._flashOn = false;
         this._currentRefreshHz = 90;
         this._currentResText = '2560×1600';
         this._activeProfile = 'balanced';
@@ -341,6 +356,7 @@ class J716FControlCenter extends PanelMenu.Button {
 
         // Hide automatically on lock screen for security
         this._sessionSig = Main.sessionMode.connect('updated', () => this._syncSessionVisibility());
+        this._queryInitialPowerSaveMode();
         this._syncSessionVisibility();
         this._syncPanelNetPolling();
 
@@ -461,10 +477,11 @@ class J716FControlCenter extends PanelMenu.Button {
         titleCol.add_child(titleLine);
 
         const subLine = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER});
-        subLine.add_child(new St.Label({
-            text: 'Ubuntu 24.04.5 · ',
+        this._osSubtitle = new St.Label({
+            text: 'Ubuntu Linux · ',
             style_class: 'j716f-cc-subtitle',
-        }));
+        });
+        subLine.add_child(this._osSubtitle);
         this._kernelChip = new St.Label({
             text: 'Linux 6.18.71',
             style_class: 'j716f-cc-chip-blue',
@@ -936,6 +953,32 @@ class J716FControlCenter extends PanelMenu.Button {
             this._confirmBox.visible = false;
     }
 
+    _queryInitialPowerSaveMode() {
+        Gio.DBus.session.call(
+            DISPLAY_CONFIG_BUS,
+            DISPLAY_CONFIG_PATH,
+            'org.freedesktop.DBus.Properties',
+            'Get',
+            new GLib.Variant('(ss)', [DISPLAY_CONFIG_BUS, 'PowerSaveMode']),
+            null,
+            Gio.DBusCallFlags.NONE,
+            1000,
+            this._cancellable,
+            (conn, res) => {
+                if (this._destroyed)
+                    return;
+                try {
+                    const reply = conn.call_finish(res);
+                    const [val] = reply.deepUnpack();
+                    this._powerSaveMode = val.unpack();
+                    this._syncPanelNetPolling();
+                } catch (_e) {
+                    // ignore
+                }
+            }
+        );
+    }
+
     _executePendingAction() {
         const action = this._pendingAction;
         this._hideConfirm();
@@ -943,16 +986,30 @@ class J716FControlCenter extends PanelMenu.Button {
             return;
         this.menu.close();
         try {
-            Gio.Subprocess.new(
+            const proc = Gio.Subprocess.new(
                 ['sudo', '-n', SWITCH_SLOT_BIN, action],
-                Gio.SubprocessFlags.NONE
+                Gio.SubprocessFlags.STDERR_PIPE
             );
+            proc.communicate_utf8_async(null, this._cancellable, (p, res) => {
+                try {
+                    const [, , stderr] = p.communicate_utf8_finish(res);
+                    if (!p.get_successful()) {
+                        const msg = (stderr || '').trim() || `退出码 ${p.get_exit_status()}`;
+                        Main.notifyError('系统切换失败', msg);
+                    }
+                } catch (_e) {
+                    // ignore if cancelled during shutdown
+                }
+            });
         } catch (e) {
             logError(e, `Failed to execute ${SWITCH_SLOT_BIN} ${action}`);
+            Main.notifyError('系统切换失败', `${e.message || e}`);
         }
     }
 
     _toggleKeepAwake() {
+        if (this._inhibitPending)
+            return;
         if (this._inhibitCookie !== 0) {
             const cookie = this._inhibitCookie;
             this._inhibitCookie = 0;
@@ -966,13 +1023,20 @@ class J716FControlCenter extends PanelMenu.Button {
                 null,
                 Gio.DBusCallFlags.NONE,
                 1500,
-                null,
-                () => {}
+                this._cancellable,
+                (conn, res) => {
+                    try {
+                        conn.call_finish(res);
+                    } catch (_e) {
+                        // ignore
+                    }
+                }
             );
             return;
         }
 
         // Flags: 4 (suspend) | 8 (idle) = 12
+        this._inhibitPending = true;
         Gio.DBus.session.call(
             SESSION_MGR_BUS,
             SESSION_MGR_PATH,
@@ -987,11 +1051,21 @@ class J716FControlCenter extends PanelMenu.Button {
             null,
             Gio.DBusCallFlags.NONE,
             1500,
-            null,
+            this._cancellable,
             (conn, res) => {
+                this._inhibitPending = false;
                 try {
                     const reply = conn.call_finish(res);
                     const [cookie] = reply.deepUnpack();
+                    if (this._destroyed) {
+                        // Immediately release if extension was disabled while call was in flight
+                        Gio.DBus.session.call(
+                            SESSION_MGR_BUS, SESSION_MGR_PATH, SESSION_MGR_BUS,
+                            'Uninhibit', new GLib.Variant('(u)', [cookie]),
+                            null, Gio.DBusCallFlags.NONE, 500, null, () => {}
+                        );
+                        return;
+                    }
                     this._inhibitCookie = cookie;
                     this._syncToggleStates();
                 } catch (e) {
@@ -1002,19 +1076,65 @@ class J716FControlCenter extends PanelMenu.Button {
     }
 
     _toggleFlashlight() {
-        try {
-            const [ok, bytes] = GLib.file_get_contents(FLASHLIGHT_PATH);
-            const cur = ok ? parseInt(new TextDecoder().decode(bytes).trim(), 10) || 0 : 0;
-            const next = cur > 0 ? 0 : 100;
-            GLib.file_set_contents(FLASHLIGHT_PATH, `${next}\n`);
-        } catch (_e) {
+        const nextOn = !this._flashOn;
+        const payload = nextOn ? '100\n' : '0\n';
+        const file = Gio.File.new_for_path(FLASHLIGHT_PATH);
+
+        // Direct non-atomic write (GLib.file_set_contents fails on sysfs due to tmp+rename)
+        file.open_readwrite_async(GLib.PRIORITY_DEFAULT, this._cancellable, (f, res) => {
+            if (this._destroyed)
+                return;
             try {
-                Gio.Subprocess.new(['/usr/local/bin/j716f-flashlight', 'toggle'], Gio.SubprocessFlags.NONE);
-            } catch (_e2) {
-                // ignore
+                const ioStream = f.open_readwrite_finish(res);
+                const out = ioStream.get_output_stream();
+                out.write_all_async(
+                    new TextEncoder().encode(payload),
+                    GLib.PRIORITY_DEFAULT,
+                    this._cancellable,
+                    (o, wres) => {
+                        try {
+                            o.write_all_finish(wres);
+                            ioStream.close_async(GLib.PRIORITY_DEFAULT, null, null);
+                            if (!this._destroyed) {
+                                this._flashOn = nextOn;
+                                this._collector.setFlashlightHint(nextOn);
+                                this._syncToggleStates();
+                            }
+                        } catch (_we) {
+                            this._toggleFlashlightFallback();
+                        }
+                    }
+                );
+            } catch (_e) {
+                this._toggleFlashlightFallback();
             }
+        });
+    }
+
+    _toggleFlashlightFallback() {
+        try {
+            const proc = Gio.Subprocess.new(
+                ['/usr/local/bin/j716f-flashlight', 'toggle'],
+                Gio.SubprocessFlags.NONE
+            );
+            proc.wait_async(this._cancellable, (p, res) => {
+                try {
+                    p.wait_finish(res);
+                } catch (_e) {
+                    // ignore
+                }
+                if (!this._destroyed) {
+                    this._collector.refreshSlowAsync(this._cancellable).then(ok => {
+                        if (ok && !this._destroyed) {
+                            this._flashOn = this._collector.collect().hw.flashlightOn;
+                            this._syncToggleStates();
+                        }
+                    });
+                }
+            });
+        } catch (_e2) {
+            // ignore
         }
-        this._syncToggleStates();
     }
 
     _queryDisplayState() {
@@ -1027,8 +1147,10 @@ class J716FControlCenter extends PanelMenu.Button {
             null,
             Gio.DBusCallFlags.NONE,
             1500,
-            null,
+            this._cancellable,
             (conn, res) => {
+                if (this._destroyed)
+                    return;
                 try {
                     const reply = conn.call_finish(res);
                     const [, monitors] = reply.deepUnpack();
@@ -1054,6 +1176,9 @@ class J716FControlCenter extends PanelMenu.Button {
     }
 
     _toggleRefreshRate() {
+        if (this._refreshInFlight)
+            return;
+        this._refreshInFlight = true;
         const wantHigh = this._currentRefreshHz < 75;
         Gio.DBus.session.call(
             DISPLAY_CONFIG_BUS,
@@ -1064,42 +1189,64 @@ class J716FControlCenter extends PanelMenu.Button {
             null,
             Gio.DBusCallFlags.NONE,
             1500,
-            null,
+            this._cancellable,
             (conn, res) => {
+                if (this._destroyed) {
+                    this._refreshInFlight = false;
+                    return;
+                }
                 try {
                     const reply = conn.call_finish(res);
                     const [serial, monitors, logicalMonitors] = reply.deepUnpack();
                     let dsiConnector = 'DSI-1';
                     let targetModeId = null;
                     let targetHz = wantHigh ? 90 : 60;
+                    let matchedHz = targetHz;
 
                     for (const mon of monitors) {
                         const [spec, modes] = mon;
                         if (!spec[0].startsWith('DSI'))
                             continue;
                         dsiConnector = spec[0];
+                        let curW = 0;
+                        let curH = 0;
+                        for (const mode of modes) {
+                            if (mode[6]?.['is-current']?.unpack()) {
+                                curW = mode[1];
+                                curH = mode[2];
+                                break;
+                            }
+                        }
                         let bestDiff = 9999;
                         for (const mode of modes) {
-                            const [modeId, , , hz] = mode;
+                            const [modeId, w, h, hz] = mode;
+                            if (curW > 0 && (w !== curW || h !== curH))
+                                continue;
                             const diff = Math.abs(hz - targetHz);
                             if (diff < bestDiff) {
                                 bestDiff = diff;
                                 targetModeId = modeId;
+                                matchedHz = Math.round(hz);
                             }
                         }
                         break;
                     }
-                    if (!targetModeId || logicalMonitors.length === 0)
+                    if (!targetModeId || logicalMonitors.length === 0) {
+                        this._refreshInFlight = false;
                         return;
+                    }
 
-                    // Preserve layout, fractional scale, and current rotation transform
+                    // Use method=1 (temporary) if rotated so portrait orientation is never
+                    // persisted into monitors.xml; persist (method=2) only in normal landscape.
+                    let anyRotated = false;
                     const newLogical = logicalMonitors.map(lm => {
                         const [x, y, scale, transform, primary, lmMons] = lm;
+                        if (transform !== 0)
+                            anyRotated = true;
                         const monEntries = lmMons.map(mSpec => {
                             const connName = mSpec[0];
                             if (connName === dsiConnector)
                                 return [connName, targetModeId, {}];
-                            // Keep current mode for any external DP monitor
                             let curId = '';
                             for (const mon of monitors) {
                                 if (mon[0][0] === connName) {
@@ -1125,18 +1272,21 @@ class J716FControlCenter extends PanelMenu.Button {
                         'ApplyMonitorsConfig',
                         new GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', [
                             serial,
-                            2,
+                            anyRotated ? 1 : 2,
                             newLogical,
                             {},
                         ]),
                         null,
                         Gio.DBusCallFlags.NONE,
                         2500,
-                        null,
+                        this._cancellable,
                         (c2, r2) => {
+                            this._refreshInFlight = false;
+                            if (this._destroyed)
+                                return;
                             try {
                                 c2.call_finish(r2);
-                                this._currentRefreshHz = targetHz;
+                                this._currentRefreshHz = matchedHz;
                                 this._syncToggleStates();
                                 this._refreshTelemetry();
                             } catch (e2) {
@@ -1145,6 +1295,7 @@ class J716FControlCenter extends PanelMenu.Button {
                         }
                     );
                 } catch (e) {
+                    this._refreshInFlight = false;
                     logError(e, 'GetCurrentState failed');
                 }
             }
@@ -1161,8 +1312,10 @@ class J716FControlCenter extends PanelMenu.Button {
             null,
             Gio.DBusCallFlags.NONE,
             1000,
-            null,
+            this._cancellable,
             (conn, res) => {
+                if (this._destroyed)
+                    return;
                 try {
                     const reply = conn.call_finish(res);
                     const [val] = reply.deepUnpack();
@@ -1176,7 +1329,8 @@ class J716FControlCenter extends PanelMenu.Button {
     }
 
     _cyclePowerProfile() {
-        const idx = PROFILE_ORDER.indexOf(this._activeProfile);
+        const prev = this._activeProfile;
+        const idx = PROFILE_ORDER.indexOf(prev);
         const next = PROFILE_ORDER[(idx + 1) % PROFILE_ORDER.length];
         this._activeProfile = next;
         this._updateProfileBadge();
@@ -1193,8 +1347,18 @@ class J716FControlCenter extends PanelMenu.Button {
             null,
             Gio.DBusCallFlags.NONE,
             1000,
-            null,
-            () => {}
+            this._cancellable,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                } catch (e) {
+                    logError(e, 'Failed to set ActiveProfile');
+                    if (!this._destroyed) {
+                        this._activeProfile = prev;
+                        this._updateProfileBadge();
+                    }
+                }
+            }
         );
     }
 
@@ -1225,15 +1389,7 @@ class J716FControlCenter extends PanelMenu.Button {
         const highHz = this._currentRefreshHz >= 75;
         this._tgRefresh.setActive(highHz, 'video-display-symbolic', highHz ? '90Hz 高刷' : '60Hz 省电');
 
-        let flashOn = false;
-        try {
-            const [ok, bytes] = GLib.file_get_contents(FLASHLIGHT_PATH);
-            if (ok)
-                flashOn = (parseInt(new TextDecoder().decode(bytes).trim(), 10) || 0) > 0;
-        } catch (_e) {
-            // ignore
-        }
-        this._tgFlash.setActive(flashOn);
+        this._tgFlash.setActive(this._flashOn);
 
         const natScroll = this._touchpadSettings.get_boolean('natural-scroll');
         this._tgTouchpad.setActive(natScroll);
@@ -1251,10 +1407,29 @@ class J716FControlCenter extends PanelMenu.Button {
             lbl.add_style_class_name('j716f-cc-status-ok');
     }
 
-    _refreshTelemetry() {
+    _refreshTelemetry(kickAsync = true) {
+        if (this._destroyed)
+            return;
         const d = this._collector.collect();
+        this._flashOn = d.hw.flashlightOn;
+        this._renderTelemetry(d);
 
-        // Header kernel badge
+        if (kickAsync) {
+            this._collector.refreshSlowAsync(this._cancellable).then(updated => {
+                if (updated && !this._destroyed && this.menu?.isOpen) {
+                    const fresh = this._collector.collect();
+                    this._flashOn = fresh.hw.flashlightOn;
+                    this._renderTelemetry(fresh);
+                    this._syncToggleStates();
+                }
+            }).catch(() => {});
+        }
+    }
+
+    _renderTelemetry(d) {
+        // Header kernel & OS badge
+        if (this._osSubtitle && d.hw.osPretty)
+            this._osSubtitle.text = `${d.hw.osPretty} · `;
         this._kernelChip.text = `Linux ${d.hw.kernelShort}`;
 
         // CPU
@@ -1296,7 +1471,7 @@ class J716FControlCenter extends PanelMenu.Button {
         this._lastRxHist = d.net.rxHistory;
         this._lastTxHist = d.net.txHistory;
         this._netSpark.queue_repaint();
-        this._netIfaceRow.valLabel.text = `${d.net.iface} · QCA6390 · ${d.net.bbr.toUpperCase()}`;
+        this._netIfaceRow.valLabel.text = `${d.net.iface} · ${d.net.driverLabel} · ${d.net.bbr.toUpperCase()}`;
         this._netPktRow.valLabel.text =
             `收 ${formatCount(d.net.rxPkts)} · 发 ${formatCount(d.net.txPkts)} · 错 ${d.net.errs}`;
 
@@ -1345,10 +1520,15 @@ class J716FControlCenter extends PanelMenu.Button {
         this._queryDisplayState();
         this._queryPowerProfile();
         this._syncToggleStates();
-        this._refreshTelemetry();
+        this._refreshTelemetry(true);
         // Re-apply progress bar widths after first layout allocation
-        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            if (this.menu?.isOpen) {
+        if (this._idleLayoutId) {
+            GLib.source_remove(this._idleLayoutId);
+            this._idleLayoutId = 0;
+        }
+        this._idleLayoutId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._idleLayoutId = 0;
+            if (!this._destroyed && this.menu?.isOpen) {
                 this._memBar.setFraction(this._lastMemFrac, this._lastMemLevel);
                 this._batBar.setFraction(this._lastBatFrac, this._lastBatLevel);
             }
@@ -1359,11 +1539,11 @@ class J716FControlCenter extends PanelMenu.Button {
     _startPolling() {
         this._stopPolling();
         this._pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
-            if (!this.menu || !this.menu.isOpen) {
+            if (this._destroyed || !this.menu || !this.menu.isOpen) {
                 this._pollId = 0;
                 return GLib.SOURCE_REMOVE;
             }
-            this._refreshTelemetry();
+            this._refreshTelemetry(true);
             this._syncToggleStates();
             return GLib.SOURCE_CONTINUE;
         });
@@ -1377,8 +1557,14 @@ class J716FControlCenter extends PanelMenu.Button {
     }
 
     destroy() {
+        this._destroyed = true;
+        this._cancellable?.cancel();
         this._stopPolling();
         this._stopPanelNetPolling();
+        if (this._idleLayoutId) {
+            GLib.source_remove(this._idleLayoutId);
+            this._idleLayoutId = 0;
+        }
         if (this._powerSaveSubId) {
             Gio.DBus.session.signal_unsubscribe(this._powerSaveSubId);
             this._powerSaveSubId = 0;

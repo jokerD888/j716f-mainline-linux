@@ -1,0 +1,47 @@
+From: Lenovo TB-J716F Mainline Port <j716f@local>
+Subject: [PATCH 20/20] net: scm: wrap put_user() in helper for Clang 15 asm goto + cleanup
+
+Clang 15's JumpDiagnostics rejects ARM64's asm goto put_user() inside any
+function block that declares an __attribute__((cleanup)) variable such as
+FD_PREPARE(), even though put_user()'s goto target lies within its own
+statement-expression. Moving put_user() into a tiny static inline helper
+separates the AST scopes while compiling to identical inlined code.
+
+---
+diff --git a/net/core/scm.c b/net/core/scm.c
+index 111111111111..222222222222 100644
+--- a/net/core/scm.c
++++ b/net/core/scm.c
+@@ -354,25 +354,30 @@ static int scm_max_fds(struct msghdr *msg)
+ }
+ 
++static inline int scm_put_user_fd(int val, int __user *ufd)
++{
++	return put_user(val, ufd);
++}
++
+ int scm_recv_one_fd(struct file *f, int __user *ufd, unsigned int flags,
+ 		    bool notrunc)
+ {
+ 	int error;
+ 
+ 	if (!ufd)
+ 		return -EFAULT;
+ 
+ 	error = security_file_receive(f);
+ 	if (error)
+-		return notrunc ? put_user(error, ufd) : error;
++		return notrunc ? scm_put_user_fd(error, ufd) : error;
+ 
+ 	FD_PREPARE(fdf, flags, get_file(f));
+ 	if (fdf.err)
+ 		return fdf.err;
+ 
+-	error = put_user(fd_prepare_fd(fdf), ufd);
++	error = scm_put_user_fd(fd_prepare_fd(fdf), ufd);
+ 	if (error)
+ 		return error;
+ 
+ 	__receive_sock(fd_prepare_file(fdf));
+ 	return fd_publish(fdf);
+ }

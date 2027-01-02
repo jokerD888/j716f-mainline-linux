@@ -1,5 +1,5 @@
 {
-  "HighEfficiencyModeEnabled": true,
+  "HighEfficiencyModeState": 1,
   "HighEfficiencyModeTimeBeforeDiscardInMinutes": 15,
   "BatterySaverModeAvailability": 1
 }

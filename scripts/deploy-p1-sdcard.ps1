@@ -32,6 +32,7 @@ if ([string]::IsNullOrWhiteSpace($RootfsTarZst)) {
 if (-not (Test-Path $RootfsTarZst)) {
     throw "Rootfs archive not found: $RootfsTarZst"
 }
+$RootfsTarZst = (Resolve-Path $RootfsTarZst).Path
 
 $sshKey = if ($env:J716F_SSH_KEY) { $env:J716F_SSH_KEY } else { Join-Path $env:USERPROFILE ".ssh\id_ed25519" }
 $sshArgs = @(
@@ -66,9 +67,9 @@ function Invoke-RemoteScript([string]$ScriptText) {
 }
 
 Write-Host "=== [1/5] Verifying rescue shell and /dev/mmcblk0 identity ===" -ForegroundColor Cyan
-$checkCmd = 'export PATH=/sbin:/bin:/usr/sbin:/usr/bin; set -e; hostname; [ -b /dev/mmcblk0 ] || { echo "NO_MMC"; exit 1; }; cat /sys/block/mmcblk0/device/type /sys/block/mmcblk0/device/name /sys/block/mmcblk0/size; which sfdisk mkfs.ext4 mkfs.vfat tar blkid'
+$checkCmd = 'export PATH=/sbin:/bin:/usr/sbin:/usr/bin; set -e; H="$(hostname)"; echo "HOST=$H"; [ "$H" = "j716f-rescue" ] || { echo "SAFETY ABORT: not in j716f-rescue ($H)"; exit 1; }; [ -b /dev/mmcblk0 ] || { echo "NO_MMC"; exit 1; }; T="$(cat /sys/block/mmcblk0/device/type)"; echo "TYPE=$T"; [ "$T" = "SD" ] || { echo "SAFETY ABORT: mmcblk0 type is $T, expected SD"; exit 1; }; if awk '\''$2=="/" && $1 ~ /mmcblk0/ {exit 1}'\'' /proc/mounts; then :; else echo "SAFETY ABORT: mmcblk0 is mounted as /"; exit 1; fi; cat /sys/block/mmcblk0/device/name /sys/block/mmcblk0/size; which sfdisk mkfs.ext4 mkfs.vfat tar blkid'
 $checkOut = & ssh @sshArgs $checkCmd
-if ($LASTEXITCODE -ne 0) { throw "Rescue shell check failed." }
+if ($LASTEXITCODE -ne 0) { throw "Rescue shell safety check failed." }
 $checkOut | ForEach-Object { Write-Host "  $_" }
 
 Write-Host "=== [2/5] Partitioning and formatting /dev/mmcblk0 (Layout=$Layout) ===" -ForegroundColor Yellow
@@ -87,7 +88,7 @@ EOF
 sleep 2
 [ -b /dev/mmcblk0p1 ] && [ -b /dev/mmcblk0p2 ]
 mkfs.vfat -F 32 -n SHARED /dev/mmcblk0p1
-mkfs.ext4 -F -L ubuntu-root /dev/mmcblk0p2
+mkfs.ext4 -F -E nodiscard -L ubuntu-root /dev/mmcblk0p2
 blkid /dev/mmcblk0p1 /dev/mmcblk0p2
 mkdir -p /mnt/ubuntu
 mount -t ext4 -o rw,noatime /dev/mmcblk0p2 /mnt/ubuntu
@@ -107,7 +108,7 @@ type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="ubuntu-root"
 EOF
 sleep 2
 [ -b /dev/mmcblk0p1 ]
-mkfs.ext4 -F -L ubuntu-root /dev/mmcblk0p1
+mkfs.ext4 -F -E nodiscard -L ubuntu-root /dev/mmcblk0p1
 blkid /dev/mmcblk0p1
 mkdir -p /mnt/ubuntu
 mount -t ext4 -o rw,noatime /dev/mmcblk0p1 /mnt/ubuntu

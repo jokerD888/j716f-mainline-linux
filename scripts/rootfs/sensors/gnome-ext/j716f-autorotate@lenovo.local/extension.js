@@ -198,6 +198,11 @@ class BrightnessAutoManager {
         if (this._item) {
             if (this._item._iconButton)
                 this._item._iconButton.style = null;
+            try {
+                this._item.menu?.removeAll?.();
+            } catch (_e) {
+                // ignore
+            }
             this._item.iconName = this._origIconName;
             this._item.iconLabel = this._origIconLabel || '';
             this._item.iconReactive = this._origIconReactive;
@@ -227,6 +232,7 @@ class PowerWakeManager {
     constructor() {
         this._powerSaveMode = 0;
         this._suppressPowerUntilUsec = 0;
+        this._lastWakeUsec = 0;
         this._wakeRetryId = 0;
         this._origLock = null;
         this._origWakeUpScreen = null;
@@ -285,8 +291,11 @@ class PowerWakeManager {
         if (shield) {
             this._origLock = shield.lock;
             shield.lock = _animate => {
+                // Never force _completeLockScreenShown while unlock transition (HIDING) is in progress
+                const wasActive = Boolean(shield._isActive);
                 this._origLock.call(shield, false);
-                if (shield._isLocked && !shield._isActive &&
+                if (!wasActive && shield._isLocked && !shield._isActive &&
+                    shield._lockScreenGroup?.visible &&
                     typeof shield._completeLockScreenShown === 'function') {
                     shield._completeLockScreenShown();
                 }
@@ -363,13 +372,25 @@ class PowerWakeManager {
             Gio.DBusCallFlags.NONE,
             1000,
             null,
-            () => {}
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                } catch (_e) {
+                    // ignore
+                }
+            }
         );
     }
 
     _forceWakeScreen() {
+        const now = GLib.get_monotonic_time();
+        // Deduplicate paired PrepareForSleep(false) + ScreenShield._wakeUpScreen bursts
+        if (now - this._lastWakeUsec < 300000)
+            return;
+        this._lastWakeUsec = now;
+
         const shield = Main.screenShield;
-        if (shield) {
+        if (shield && shield.active) {
             try {
                 shield._longLightbox?.lightOff();
                 shield._shortLightbox?.lightOff();
@@ -482,8 +503,9 @@ class MicIndicatorFilter {
                     const desc = (out.get_description?.() || '').toLowerCase();
                     if (ignoredIds.has(appId))
                         return false;
-                    if (name.includes('echo-cancel') || name.includes('j716f_aec') ||
-                        desc.includes('echo-cancel') || desc.includes('j716f_aec'))
+                    if (name.startsWith('j716f_aec') || desc.startsWith('j716f_aec') ||
+                        name === 'echo-cancel-sink' || desc === 'echo-cancel sink' ||
+                        desc === 'echo-cancel capture')
                         return false;
                     return true;
                 });

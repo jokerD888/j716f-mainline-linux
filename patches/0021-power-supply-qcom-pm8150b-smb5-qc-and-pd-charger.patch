@@ -1,0 +1,1196 @@
+From: Lenovo TB-J716F Mainline Port <j716f@local>
+Subject: [PATCH 21/21] power: supply: add Qualcomm PM8150B SMB5 QC2/QC3 & USB-C PD charger driver
+
+Adds a dedicated mainline driver for the Qualcomm PM8150B SMB5 switch-mode
+battery charger on Lenovo TB-J716F (SM8250-AC), restoring:
+- Stock 20W Quick Charge 2.0/3.0 charging (9V/2A & continuous 9.8-10V/2A)
+  via PM8150B's built-in hardware HVDCP engine & bounded QC3.0 stepping.
+- Standard USB-C Power Delivery 3.0 fast charging (5V/3A, 9V/2.2A,
+  12V/1.65A up to 20W) via power_supply notifier watching tcpm-source-psy.
+- Factory battery float voltage (4.40V) and fast charge current (up to 4.2A)
+  with dual hardware + software JEITA and PM8150B die-temp thermal protection.
+- Zero periodic timers when unplugged so ~0.15W s2idle standby is untouched.
+
+---
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index dca4be23e..57fd41eb6 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1078,6 +1078,15 @@ config BATTERY_UG3105
+ 	  device is off or suspended, the functionality of this driver is
+ 	  limited to reporting capacity only.
+ 
++config CHARGER_QCOM_PM8150B
++	tristate "Qualcomm PM8150B SMB5 charger driver (QC2/QC3 & USB-C PD)"
++	depends on MFD_SPMI_PMIC
++	depends on IIO
++	help
++	  Say Y or M here to enable the Qualcomm PM8150B SMB5 battery charger
++	  driver with BC1.2 APSD, Quick Charge 2.0/3.0, and USB-C PD 3.0
++	  input current limit / thermal / JEITA management.
++
+ config CHARGER_QCOM_SMB2
+ 	tristate "Qualcomm PMI8998 PMIC charger driver"
+ 	depends on MFD_SPMI_PMIC
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 99a820d38..549c84cb8 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -124,4 +124,5 @@ obj-$(CONFIG_BATTERY_SURFACE)	+= surface_battery.o
+ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
++obj-$(CONFIG_CHARGER_QCOM_PM8150B)	+= qcom_pm8150b_charger.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
+new file mode 100644
+index 000000000..c94130cc9
+--- /dev/null
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -0,0 +1,1146 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm PM8150B SMB5 Switch-Mode Battery Charger Driver
++ *
++ * Supports:
++ *  - BC1.2 APSD (SDP 500mA, CDP 1.5A, DCP/OCP 2.0A)
++ *  - Qualcomm Quick Charge 2.0 (9V/2A = 18W) & Quick Charge 3.0 (continuous
++ *    stepping up to target ~9.8-10.0V / 2.0A = 20W) via PM8150B HVDCP engine
++ *  - USB-C Power Delivery 3.0 (5V/3A, 9V/2.2A, 12V/1.65A up to 20W) via live
++ *    tcpm-source-psy power_supply notifier, strictly disabling HVDCP on PD
++ *  - Dual hardware + software thermal & JEITA safety (PM8150B hardware AICL,
++ *    hardware JEITA, hardware die-temp regulation + battery & die-temp FCC/FV
++ *    stepping while plugged in; zero periodic wakeups on battery / s2idle)
++ *
++ * Strictly avoids DCDC OTG registers (0x1140..0x11FF owned by pm8150b-vbus-reg)
++ * and TYPEC/PDPHY registers (0x1500..0x17FF owned by qcom-pmic-typec).
++ */
++
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/devm-helpers.h>
++#include <linux/iio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/math64.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/notifier.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/string.h>
++#include <linux/workqueue.h>
++
++/* Peripheral offsets relative to CHGR base (0x1000) */
++#define SMB5_CHGR_STATUS_1			0x0006
++#define SMB5_CHGR_STATUS_MASK			GENMASK(2, 0)
++enum smb5_chg_state {
++	SMB5_CHG_INHIBIT = 0,
++	SMB5_CHG_TRICKLE,
++	SMB5_CHG_PRE,
++	SMB5_CHG_FULLON,
++	SMB5_CHG_TAPER,
++	SMB5_CHG_TERMINATE,
++	SMB5_CHG_PAUSE,
++	SMB5_CHG_DISABLE,
++};
++
++#define SMB5_CHGR_ENABLE_CMD			0x0042
++#define SMB5_CHGR_ENABLE_BIT			BIT(0)
++#define SMB5_CHGR_FCC_CFG			0x0061
++#define SMB5_CHGR_FV_CFG			0x0070
++
++/* DCDC read-only status registers (0x1100..0x110F) */
++#define SMB5_DCDC_ICL_MAX_STATUS		0x0106
++#define SMB5_DCDC_ICL_STATUS			0x0107
++#define SMB5_DCDC_AICL_ICL_STATUS		0x0108
++#define SMB5_DCDC_AICL_STATUS			0x010A
++#define SMB5_DCDC_POWER_PATH_STATUS		0x010B
++#define SMB5_PPATH_USBIN_SUSPEND_BIT		BIT(6)
++#define SMB5_PPATH_USE_USBIN_BIT		BIT(4)
++#define SMB5_PPATH_VALID_INPUT_BIT		BIT(0)
++
++/* USBIN peripheral registers (0x1300..0x13FF) */
++#define SMB5_USBIN_APSD_STATUS			0x0307
++#define SMB5_APSD_HVDCP_TIMEOUT_BIT		BIT(6)
++#define SMB5_APSD_QC_AUTH_DONE_BIT		BIT(2)
++#define SMB5_APSD_QC_CHARGER_BIT		BIT(1)
++#define SMB5_APSD_DTC_DONE_BIT			BIT(0)
++
++#define SMB5_USBIN_APSD_RESULT			0x0308
++#define SMB5_RESULT_QC_3P0_BIT			BIT(6)
++#define SMB5_RESULT_QC_2P0_BIT			BIT(5)
++#define SMB5_RESULT_FLOAT_BIT			BIT(4)
++#define SMB5_RESULT_DCP_BIT			BIT(3)
++#define SMB5_RESULT_CDP_BIT			BIT(2)
++#define SMB5_RESULT_OCP_BIT			BIT(1)
++#define SMB5_RESULT_SDP_BIT			BIT(0)
++
++#define SMB5_USBIN_QC_CHANGE_STATUS		0x0309
++#define SMB5_QC_12V_BIT				BIT(2)
++#define SMB5_QC_9V_BIT				BIT(1)
++#define SMB5_QC_5V_BIT				BIT(0)
++
++#define SMB5_USBIN_INT_RT_STS			0x0310
++#define SMB5_USBIN_PLUGIN_RT_BIT		BIT(4)
++
++#define SMB5_USBIN_CMD_IL			0x0340
++#define SMB5_USBIN_SUSPEND_BIT			BIT(0)
++
++#define SMB5_USBIN_CMD_APSD			0x0341
++#define SMB5_APSD_RERUN_BIT			BIT(0)
++
++#define SMB5_USBIN_CMD_ICL_OVERRIDE		0x0342
++#define SMB5_ICL_OVERRIDE_BIT			BIT(0)
++
++#define SMB5_USBIN_CMD_HVDCP_2			0x0343
++#define SMB5_HVDCP_FORCE_12V_BIT		BIT(5)
++#define SMB5_HVDCP_FORCE_9V_BIT			BIT(4)
++#define SMB5_HVDCP_FORCE_5V_BIT			BIT(3)
++#define SMB5_HVDCP_IDLE_BIT			BIT(2)
++#define SMB5_HVDCP_SINGLE_DEC_BIT		BIT(1)
++#define SMB5_HVDCP_SINGLE_INC_BIT		BIT(0)
++
++#define SMB5_USBIN_ADAPTER_ALLOW_OVERRIDE	0x0344
++#define SMB5_ALLOW_CONTINUOUS			BIT(3)
++#define SMB5_ALLOW_FORCE_12V			BIT(2)
++#define SMB5_ALLOW_FORCE_9V			BIT(1)
++#define SMB5_ALLOW_FORCE_5V			BIT(0)
++#define SMB5_ALLOW_NULL				0x00
++
++#define SMB5_USBIN_HVDCP_PULSE_MAX		0x035B
++#define SMB5_HVDCP_QC2_MAX_MASK			GENMASK(7, 6)
++#define SMB5_HVDCP_QC2_MAX_5V			0x00
++#define SMB5_HVDCP_QC2_MAX_9V			0x40
++#define SMB5_HVDCP_QC2_MAX_12V			0x80
++#define SMB5_HVDCP_QC3_PULSES_MASK		GENMASK(5, 0)
++
++#define SMB5_USBIN_OPTIONS_1_CFG		0x0362
++#define SMB5_HVDCP_AUTH_ALG_EN_BIT		BIT(6)
++#define SMB5_HVDCP_AUTONOMOUS_EN_BIT		BIT(5)
++#define SMB5_BC1P2_SRC_DETECT_BIT		BIT(3)
++#define SMB5_HVDCP_EN_BIT			BIT(2)
++
++#define SMB5_USBIN_LOAD_CFG			0x0365
++#define SMB5_ICL_OVERRIDE_AFTER_APSD_BIT	BIT(4)
++
++#define SMB5_USBIN_ICL_OPTIONS			0x0366
++#define SMB5_CFG_USB3P0_SEL_BIT			BIT(2)
++#define SMB5_USB51_MODE_BIT			BIT(1)
++#define SMB5_USBIN_MODE_CHG_BIT			BIT(0)
++
++#define SMB5_USBIN_ICL_CFG			0x0370
++
++#define SMB5_USBIN_AICL_OPTIONS_CFG		0x0380
++#define SMB5_AICL_EN_BIT			BIT(2)
++
++/* MISC peripheral registers (0x1600..0x16FF) */
++#define SMB5_MISC_AICL_CMD			0x0644
++#define SMB5_MISC_RERUN_AICL_BIT		BIT(0)
++
++/* PM8150B SMB5 scaling constants (from smb5_pm8150b_params) */
++#define SMB5_FCC_STEP_UA			50000
++#define SMB5_FCC_MAX_HW_UA			4500000
++#define SMB5_ICL_STEP_UA			50000
++#define SMB5_ICL_MIN_UA				500000
++#define SMB5_ICL_MAX_HW_UA			3000000
++#define SMB5_FV_MIN_UV				3600000
++#define SMB5_FV_MAX_HW_UV			4450000
++#define SMB5_FV_STEP_UV				10000
++
++/* Thermal watchdog interval while plugged in (disabled when unplugged) */
++#define SMB5_THERMAL_POLL_MS			15000
++
++enum smb5_protocol {
++	SMB5_PROTO_NONE = 0,
++	SMB5_PROTO_SDP,
++	SMB5_PROTO_CDP,
++	SMB5_PROTO_DCP,
++	SMB5_PROTO_OCP,
++	SMB5_PROTO_FLOAT,
++	SMB5_PROTO_QC2,
++	SMB5_PROTO_QC3,
++	SMB5_PROTO_PD,
++	SMB5_PROTO_PD_PPS,
++};
++
++static const char *const smb5_proto_names[] = {
++	[SMB5_PROTO_NONE]   = "None",
++	[SMB5_PROTO_SDP]    = "USB-SDP",
++	[SMB5_PROTO_CDP]    = "USB-CDP",
++	[SMB5_PROTO_DCP]    = "USB-DCP",
++	[SMB5_PROTO_OCP]    = "USB-OCP",
++	[SMB5_PROTO_FLOAT]  = "USB-Float",
++	[SMB5_PROTO_QC2]    = "QC2.0",
++	[SMB5_PROTO_QC3]    = "QC3.0",
++	[SMB5_PROTO_PD]     = "USB-PD",
++	[SMB5_PROTO_PD_PPS] = "USB-PD-PPS",
++};
++
++struct pm8150b_chg {
++	struct device *dev;
++	struct regmap *regmap;
++	u32 base;
++
++	struct iio_channel *usb_in_v_chan;
++	struct iio_channel *usb_in_i_chan;
++	struct iio_channel *chg_temp_chan;
++
++	struct power_supply *usb_psy;
++	struct notifier_block psy_nb;
++	char tcpm_psy_name[64];
++
++	struct mutex lock;
++	struct delayed_work eval_work;
++	struct delayed_work thermal_work;
++
++	/* DT configuration */
++	u32 fv_max_uv;
++	u32 fcc_max_ua;
++	u32 usb_icl_max_ua;
++	u32 pd_max_power_uw;
++	u32 hvdcp_target_uv;
++
++	/* Runtime state */
++	bool online;
++	bool pd_active;
++	bool qc_tuned;
++	bool apsd_rerun_issued;
++	u8 apsd_retries;
++	enum smb5_protocol proto;
++	enum power_supply_usb_type usb_type;
++	u32 active_icl_ua;
++	u32 active_fcc_ua;
++	u32 active_fv_uv;
++	u32 user_icl_cap_ua;
++};
++
++static int smb5_read(struct pm8150b_chg *chg, u16 offset, u8 *val)
++{
++	unsigned int tmp = 0;
++	int rc;
++
++	rc = regmap_read(chg->regmap, chg->base + offset, &tmp);
++	if (rc < 0)
++		return rc;
++	*val = tmp & 0xff;
++	return 0;
++}
++
++static int smb5_write(struct pm8150b_chg *chg, u16 offset, u8 val)
++{
++	return regmap_write(chg->regmap, chg->base + offset, val);
++}
++
++static int smb5_update_bits(struct pm8150b_chg *chg, u16 offset, u8 mask, u8 val)
++{
++	return regmap_update_bits(chg->regmap, chg->base + offset, mask, val);
++}
++
++static bool smb5_is_usbin_present(struct pm8150b_chg *chg)
++{
++	u8 rt = 0, ppath = 0;
++
++	if (smb5_read(chg, SMB5_USBIN_INT_RT_STS, &rt) == 0 &&
++	    (rt & SMB5_USBIN_PLUGIN_RT_BIT))
++		return true;
++
++	if (smb5_read(chg, SMB5_DCDC_POWER_PATH_STATUS, &ppath) == 0 &&
++	    (ppath & SMB5_PPATH_USE_USBIN_BIT) &&
++	    (ppath & SMB5_PPATH_VALID_INPUT_BIT))
++		return true;
++
++	return false;
++}
++
++static int smb5_read_usbin_uv(struct pm8150b_chg *chg, int *uv)
++{
++	int val = 0, rc;
++
++	if (!chg->usb_in_v_chan)
++		return -ENODEV;
++
++	rc = iio_read_channel_processed(chg->usb_in_v_chan, &val);
++	if (rc < 0)
++		return rc;
++
++	*uv = max(val, 0);
++	return 0;
++}
++
++static int smb5_read_usbin_ua(struct pm8150b_chg *chg, int *ua)
++{
++	int uv = 0, rc;
++
++	if (!chg->usb_in_i_chan)
++		return -ENODEV;
++
++	rc = iio_read_channel_processed(chg->usb_in_i_chan, &uv);
++	if (rc < 0)
++		return rc;
++
++	/* PM8150B buck mode USB_IN_I sense gain is 0.2 V/A => uA = uV * 5 */
++	*ua = max(uv, 0) * 5;
++	return 0;
++}
++
++static int smb5_read_chg_temp_mdeg(struct pm8150b_chg *chg, int *mdeg)
++{
++	if (!chg->chg_temp_chan)
++		return -ENODEV;
++
++	return iio_read_channel_processed(chg->chg_temp_chan, mdeg);
++}
++
++static int smb5_set_fv_uv(struct pm8150b_chg *chg, u32 fv_uv)
++{
++	u32 clamped = clamp(fv_uv, (u32)SMB5_FV_MIN_UV,
++			    min(chg->fv_max_uv, (u32)SMB5_FV_MAX_HW_UV));
++	u8 code = (clamped - SMB5_FV_MIN_UV) / SMB5_FV_STEP_UV;
++	int rc;
++
++	rc = smb5_write(chg, SMB5_CHGR_FV_CFG, code);
++	if (rc == 0)
++		chg->active_fv_uv = SMB5_FV_MIN_UV + code * SMB5_FV_STEP_UV;
++	return rc;
++}
++
++static int smb5_set_fcc_ua(struct pm8150b_chg *chg, u32 fcc_ua)
++{
++	u32 clamped = clamp(fcc_ua, 0u,
++			    min(chg->fcc_max_ua, (u32)SMB5_FCC_MAX_HW_UA));
++	u8 code = clamped / SMB5_FCC_STEP_UA;
++	int rc;
++
++	rc = smb5_write(chg, SMB5_CHGR_FCC_CFG, code);
++	if (rc == 0)
++		chg->active_fcc_ua = code * SMB5_FCC_STEP_UA;
++	return rc;
++}
++
++static int smb5_set_icl_ua(struct pm8150b_chg *chg, u32 icl_ua, bool hc_mode)
++{
++	u32 target = icl_ua;
++	int rc;
++
++	if (chg->user_icl_cap_ua > 0)
++		target = min(target, chg->user_icl_cap_ua);
++	target = clamp(target, (u32)SMB5_ICL_MIN_UA, (u32)SMB5_ICL_MAX_HW_UA);
++
++	if (!hc_mode && target <= 500000) {
++		/* Safe USB 2.0 500 mA mode (SW_OVERRIDE_USB51_MODE) */
++		rc = smb5_update_bits(chg, SMB5_USBIN_ICL_OPTIONS,
++				      SMB5_CFG_USB3P0_SEL_BIT |
++				      SMB5_USB51_MODE_BIT |
++				      SMB5_USBIN_MODE_CHG_BIT,
++				      SMB5_USB51_MODE_BIT);
++		if (rc < 0)
++			return rc;
++		rc = smb5_update_bits(chg, SMB5_USBIN_CMD_ICL_OVERRIDE,
++				      SMB5_ICL_OVERRIDE_BIT,
++				      SMB5_ICL_OVERRIDE_BIT);
++		if (rc < 0)
++			return rc;
++		rc = smb5_update_bits(chg, SMB5_USBIN_LOAD_CFG,
++				      SMB5_ICL_OVERRIDE_AFTER_APSD_BIT, 0);
++		if (rc < 0)
++			return rc;
++		chg->active_icl_ua = 500000;
++	} else {
++		/* High-Current mode (SW_OVERRIDE_HC_MODE per Qualcomm smb5-lib) */
++		u8 code = target / SMB5_ICL_STEP_UA;
++
++		rc = smb5_write(chg, SMB5_USBIN_ICL_CFG, code);
++		if (rc < 0)
++			return rc;
++		rc = smb5_update_bits(chg, SMB5_USBIN_ICL_OPTIONS,
++				      SMB5_USBIN_MODE_CHG_BIT,
++				      SMB5_USBIN_MODE_CHG_BIT);
++		if (rc < 0)
++			return rc;
++		rc = smb5_update_bits(chg, SMB5_USBIN_CMD_ICL_OVERRIDE,
++				      SMB5_ICL_OVERRIDE_BIT, 0);
++		if (rc < 0)
++			return rc;
++		rc = smb5_update_bits(chg, SMB5_USBIN_LOAD_CFG,
++				      SMB5_ICL_OVERRIDE_AFTER_APSD_BIT,
++				      SMB5_ICL_OVERRIDE_AFTER_APSD_BIT);
++		if (rc < 0)
++			return rc;
++		chg->active_icl_ua = code * SMB5_ICL_STEP_UA;
++	}
++
++	/* Ensure USBIN is not suspended and AICL is enabled */
++	smb5_update_bits(chg, SMB5_USBIN_CMD_IL, SMB5_USBIN_SUSPEND_BIT, 0);
++	smb5_update_bits(chg, SMB5_USBIN_AICL_OPTIONS_CFG,
++			 SMB5_AICL_EN_BIT, SMB5_AICL_EN_BIT);
++	smb5_update_bits(chg, SMB5_MISC_AICL_CMD,
++			 SMB5_MISC_RERUN_AICL_BIT, SMB5_MISC_RERUN_AICL_BIT);
++	return 0;
++}
++
++static void smb5_set_hvdcp_enable(struct pm8150b_chg *chg, bool enable,
++				  bool autonomous)
++{
++	u8 mask = SMB5_HVDCP_AUTH_ALG_EN_BIT | SMB5_HVDCP_AUTONOMOUS_EN_BIT |
++		  SMB5_BC1P2_SRC_DETECT_BIT | SMB5_HVDCP_EN_BIT;
++	u8 val = SMB5_BC1P2_SRC_DETECT_BIT;
++
++	if (enable) {
++		val |= SMB5_HVDCP_EN_BIT | SMB5_HVDCP_AUTH_ALG_EN_BIT;
++		if (autonomous)
++			val |= SMB5_HVDCP_AUTONOMOUS_EN_BIT;
++	}
++
++	smb5_update_bits(chg, SMB5_USBIN_OPTIONS_1_CFG, mask, val);
++}
++
++static void smb5_hvdcp_reset_to_5v(struct pm8150b_chg *chg)
++{
++	u8 res = 0;
++
++	if (smb5_read(chg, SMB5_USBIN_APSD_RESULT, &res) == 0 &&
++	    (res & (SMB5_RESULT_QC_2P0_BIT | SMB5_RESULT_QC_3P0_BIT))) {
++		smb5_update_bits(chg, SMB5_USBIN_OPTIONS_1_CFG,
++				 SMB5_HVDCP_AUTONOMOUS_EN_BIT, 0);
++		smb5_write(chg, SMB5_USBIN_CMD_HVDCP_2, SMB5_HVDCP_FORCE_5V_BIT);
++	}
++	smb5_write(chg, SMB5_USBIN_ADAPTER_ALLOW_OVERRIDE, SMB5_ALLOW_NULL);
++}
++
++static void smb5_tune_qc3_voltage(struct pm8150b_chg *chg)
++{
++	int vbus_uv = 0, prev_uv = 0, stall_cnt = 0;
++	int i;
++
++	if (chg->qc_tuned || chg->pd_active)
++		return;
++
++	/* Disable autonomous stepping before issuing bounded manual QC3 pulses */
++	smb5_update_bits(chg, SMB5_USBIN_OPTIONS_1_CFG,
++			 SMB5_HVDCP_AUTONOMOUS_EN_BIT, 0);
++	msleep(100);
++
++	if (smb5_read_usbin_uv(chg, &vbus_uv) < 0)
++		return;
++
++	prev_uv = vbus_uv;
++	for (i = 0; i < 26; i++) {
++		if (!smb5_is_usbin_present(chg) || chg->pd_active)
++			return;
++		if (vbus_uv >= (int)chg->hvdcp_target_uv)
++			break;
++		if (vbus_uv > 10600000) {
++			smb5_write(chg, SMB5_USBIN_CMD_HVDCP_2,
++				   SMB5_HVDCP_SINGLE_DEC_BIT);
++			break;
++		}
++
++		if (smb5_write(chg, SMB5_USBIN_CMD_HVDCP_2,
++			       SMB5_HVDCP_SINGLE_INC_BIT) < 0)
++			break;
++		msleep(65);
++
++		if (smb5_read_usbin_uv(chg, &vbus_uv) < 0)
++			break;
++
++		if (vbus_uv - prev_uv < 100000) {
++			if (++stall_cnt >= 3)
++				break;
++		} else {
++			stall_cnt = 0;
++		}
++		prev_uv = vbus_uv;
++	}
++
++	chg->qc_tuned = true;
++	dev_info(chg->dev, "QC3.0 stepped VBUS to %d mV (target %u mV)\n",
++		 vbus_uv / 1000, chg->hvdcp_target_uv / 1000);
++}
++
++static bool smb5_check_tcpm_pd(struct pm8150b_chg *chg,
++			       enum power_supply_usb_type *pd_type,
++			       u32 *vmax_uv, u32 *imax_ua)
++{
++	struct power_supply *psy;
++	union power_supply_propval val = {};
++	bool active = false;
++
++	if (!chg->tcpm_psy_name[0])
++		return false;
++
++	psy = power_supply_get_by_name(chg->tcpm_psy_name);
++	if (!psy)
++		return false;
++
++	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val) == 0 &&
++	    val.intval) {
++		if (power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE,
++					      &val) == 0 &&
++		    (val.intval == POWER_SUPPLY_USB_TYPE_PD ||
++		     val.intval == POWER_SUPPLY_USB_TYPE_PD_PPS)) {
++			*pd_type = val.intval;
++			val.intval = 5000000;
++			power_supply_get_property(psy,
++						  POWER_SUPPLY_PROP_VOLTAGE_MAX,
++						  &val);
++			*vmax_uv = max(val.intval, 5000000);
++
++			val.intval = 500000;
++			power_supply_get_property(psy,
++						  POWER_SUPPLY_PROP_CURRENT_MAX,
++						  &val);
++			*imax_ua = max(val.intval, 500000);
++			active = true;
++		}
++	}
++
++	power_supply_put(psy);
++	return active;
++}
++
++static void smb5_apply_thermal_and_jeita(struct pm8150b_chg *chg)
++{
++	struct power_supply *batt_psy;
++	union power_supply_propval val = {};
++	u32 fcc_ua = chg->fcc_max_ua;
++	u32 fv_uv = chg->fv_max_uv;
++	bool chg_en = true;
++	int batt_t10 = 250; /* tenths of degC */
++	int chg_mdeg = 30000;
++
++	batt_psy = power_supply_get_by_name("bq27541-0");
++	if (batt_psy) {
++		if (power_supply_get_property(batt_psy, POWER_SUPPLY_PROP_TEMP,
++					      &val) == 0)
++			batt_t10 = val.intval;
++		power_supply_put(batt_psy);
++	}
++
++	/* Battery JEITA matching stock TB-J716F live_fdt.dts profile */
++	if (batt_t10 < 0 || batt_t10 >= 500) {
++		chg_en = false;
++		fcc_ua = 0;
++		dev_warn_ratelimited(chg->dev,
++				     "JEITA hard limit (%d.%d C): pausing charge\n",
++				     batt_t10 / 10, abs(batt_t10 % 10));
++	} else if (batt_t10 < 150) {
++		fcc_ua = min(fcc_ua, 1650000u);
++	} else if (batt_t10 >= 450) {
++		fcc_ua = min(fcc_ua, 1650000u);
++		fv_uv = min(fv_uv, 4200000u);
++	}
++
++	/* PM8150B charger die thermal guard (protects single-buck 20W load) */
++	if (smb5_read_chg_temp_mdeg(chg, &chg_mdeg) == 0) {
++		if (chg_mdeg >= 75000)
++			fcc_ua = min(fcc_ua, 1200000u);
++		else if (chg_mdeg >= 65000)
++			fcc_ua = min(fcc_ua, 2200000u);
++		else if (chg_mdeg >= 55000)
++			fcc_ua = min(fcc_ua, 3200000u);
++	}
++
++	smb5_set_fv_uv(chg, fv_uv);
++	if (chg_en) {
++		smb5_set_fcc_ua(chg, fcc_ua);
++		smb5_update_bits(chg, SMB5_CHGR_ENABLE_CMD,
++				 SMB5_CHGR_ENABLE_BIT, SMB5_CHGR_ENABLE_BIT);
++	} else {
++		smb5_update_bits(chg, SMB5_CHGR_ENABLE_CMD,
++				 SMB5_CHGR_ENABLE_BIT, 0);
++	}
++}
++
++static void smb5_thermal_work_fn(struct work_struct *work)
++{
++	struct pm8150b_chg *chg = container_of(work, struct pm8150b_chg,
++					       thermal_work.work);
++
++	mutex_lock(&chg->lock);
++	if (!smb5_is_usbin_present(chg)) {
++		chg->online = false;
++		mutex_unlock(&chg->lock);
++		return;
++	}
++
++	smb5_apply_thermal_and_jeita(chg);
++	schedule_delayed_work(&chg->thermal_work,
++			      msecs_to_jiffies(SMB5_THERMAL_POLL_MS));
++	mutex_unlock(&chg->lock);
++}
++
++static void smb5_eval_work_fn(struct work_struct *work)
++{
++	struct pm8150b_chg *chg = container_of(work, struct pm8150b_chg,
++					       eval_work.work);
++	enum power_supply_usb_type pd_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++	u32 pd_vmax_uv = 5000000, pd_imax_ua = 500000;
++	u8 apsd_st = 0, apsd_res = 0, qc_st = 0;
++	int vbus_uv = 0, ibus_ua = 0;
++	bool present;
++
++	mutex_lock(&chg->lock);
++	present = smb5_is_usbin_present(chg);
++
++	if (!present) {
++		if (chg->online) {
++			dev_info(chg->dev, "USBIN detached\n");
++			smb5_write(chg, SMB5_USBIN_ADAPTER_ALLOW_OVERRIDE,
++				   SMB5_ALLOW_NULL);
++			smb5_set_hvdcp_enable(chg, true, true);
++			smb5_set_icl_ua(chg, 500000, false);
++		}
++		chg->online = false;
++		chg->pd_active = false;
++		chg->qc_tuned = false;
++		chg->apsd_rerun_issued = false;
++		chg->apsd_retries = 0;
++		chg->proto = SMB5_PROTO_NONE;
++		chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++		cancel_delayed_work(&chg->thermal_work);
++		mutex_unlock(&chg->lock);
++		power_supply_changed(chg->usb_psy);
++		return;
++	}
++
++	chg->online = true;
++	smb5_apply_thermal_and_jeita(chg);
++
++	/* 1. USB-C PD 3.0 takes strict precedence over HVDCP / QC */
++	if (smb5_check_tcpm_pd(chg, &pd_type, &pd_vmax_uv, &pd_imax_ua)) {
++		u32 power_cap_ua, target_icl_ua;
++		u8 allow;
++
++		chg->pd_active = true;
++		chg->qc_tuned = false;
++		smb5_set_hvdcp_enable(chg, false, false);
++
++		if (pd_type == POWER_SUPPLY_USB_TYPE_PD_PPS) {
++			allow = SMB5_ALLOW_CONTINUOUS;
++			chg->proto = SMB5_PROTO_PD_PPS;
++		} else if (pd_vmax_uv <= 5500000) {
++			allow = SMB5_ALLOW_FORCE_5V;
++			chg->proto = SMB5_PROTO_PD;
++		} else if (pd_vmax_uv <= 9500000) {
++			allow = SMB5_ALLOW_FORCE_9V;
++			chg->proto = SMB5_PROTO_PD;
++		} else if (pd_vmax_uv <= 12500000) {
++			allow = SMB5_ALLOW_FORCE_12V;
++			chg->proto = SMB5_PROTO_PD;
++		} else {
++			allow = SMB5_ALLOW_CONTINUOUS;
++			chg->proto = SMB5_PROTO_PD;
++		}
++
++		smb5_write(chg, SMB5_USBIN_ADAPTER_ALLOW_OVERRIDE, allow);
++		chg->usb_type = pd_type;
++
++		/* Cap input power at DT pd_max_power_uw (default 20W) */
++		power_cap_ua = div_u64((u64)chg->pd_max_power_uw * 1000000ULL,
++				       max(pd_vmax_uv, 5000000u));
++		target_icl_ua = min(pd_imax_ua, power_cap_ua);
++		if (pd_vmax_uv >= 9000000)
++			target_icl_ua = min(target_icl_ua, 2500000u);
++		smb5_set_icl_ua(chg, target_icl_ua, true);
++
++		smb5_read_usbin_uv(chg, &vbus_uv);
++		smb5_read_usbin_ua(chg, &ibus_ua);
++		dev_info(chg->dev,
++			 "%s contract %u mV / %u mA -> ICL=%u mA FCC=%u mA (VBUS=%d mV IBUS=%d mA)\n",
++			 smb5_proto_names[chg->proto], pd_vmax_uv / 1000,
++			 pd_imax_ua / 1000, chg->active_icl_ua / 1000,
++			 chg->active_fcc_ua / 1000, vbus_uv / 1000,
++			 ibus_ua / 1000);
++		schedule_delayed_work(&chg->thermal_work,
++				      msecs_to_jiffies(SMB5_THERMAL_POLL_MS));
++		mutex_unlock(&chg->lock);
++		power_supply_changed(chg->usb_psy);
++		return;
++	}
++
++	chg->pd_active = false;
++	smb5_write(chg, SMB5_USBIN_ADAPTER_ALLOW_OVERRIDE, SMB5_ALLOW_NULL);
++	smb5_set_hvdcp_enable(chg, true, true);
++
++	/* On initial attach/probe with HVDCP newly enabled, rerun APSD once */
++	if (!chg->apsd_rerun_issued) {
++		chg->apsd_rerun_issued = true;
++		smb5_update_bits(chg, SMB5_USBIN_CMD_APSD,
++				 SMB5_APSD_RERUN_BIT, SMB5_APSD_RERUN_BIT);
++		schedule_delayed_work(&chg->eval_work, msecs_to_jiffies(1500));
++		mutex_unlock(&chg->lock);
++		return;
++	}
++
++	smb5_read(chg, SMB5_USBIN_APSD_STATUS, &apsd_st);
++	smb5_read(chg, SMB5_USBIN_APSD_RESULT, &apsd_res);
++	smb5_read(chg, SMB5_USBIN_QC_CHANGE_STATUS, &qc_st);
++
++	if (!(apsd_st & SMB5_APSD_DTC_DONE_BIT) && chg->apsd_retries < 5) {
++		chg->apsd_retries++;
++		schedule_delayed_work(&chg->eval_work, msecs_to_jiffies(400));
++		mutex_unlock(&chg->lock);
++		return;
++	}
++
++	if (apsd_res & SMB5_RESULT_QC_3P0_BIT) {
++		chg->proto = SMB5_PROTO_QC3;
++		chg->usb_type = POWER_SUPPLY_USB_TYPE_DCP;
++		smb5_tune_qc3_voltage(chg);
++		smb5_set_icl_ua(chg, chg->usb_icl_max_ua, true);
++	} else if (apsd_res & SMB5_RESULT_QC_2P0_BIT) {
++		chg->proto = SMB5_PROTO_QC2;
++		chg->usb_type = POWER_SUPPLY_USB_TYPE_DCP;
++		if (!chg->qc_tuned) {
++			smb5_update_bits(chg, SMB5_USBIN_OPTIONS_1_CFG,
++					 SMB5_HVDCP_AUTONOMOUS_EN_BIT, 0);
++			smb5_write(chg, SMB5_USBIN_CMD_HVDCP_2,
++				   SMB5_HVDCP_FORCE_9V_BIT);
++			chg->qc_tuned = true;
++		}
++		smb5_set_icl_ua(chg, chg->usb_icl_max_ua, true);
++	} else if (apsd_res & (SMB5_RESULT_DCP_BIT | SMB5_RESULT_OCP_BIT)) {
++		chg->proto = (apsd_res & SMB5_RESULT_DCP_BIT) ?
++			     SMB5_PROTO_DCP : SMB5_PROTO_OCP;
++		chg->usb_type = POWER_SUPPLY_USB_TYPE_DCP;
++		smb5_set_icl_ua(chg, chg->usb_icl_max_ua, true);
++		/* HVDCP auth can complete ~1.5s after initial DCP result */
++		if ((apsd_res & SMB5_RESULT_DCP_BIT) &&
++		    !(apsd_st & (SMB5_APSD_QC_AUTH_DONE_BIT |
++				 SMB5_APSD_HVDCP_TIMEOUT_BIT)) &&
++		    chg->apsd_retries < 4) {
++			chg->apsd_retries++;
++			schedule_delayed_work(&chg->eval_work,
++					      msecs_to_jiffies(1000));
++		}
++	} else if (apsd_res & SMB5_RESULT_CDP_BIT) {
++		chg->proto = SMB5_PROTO_CDP;
++		chg->usb_type = POWER_SUPPLY_USB_TYPE_CDP;
++		smb5_set_icl_ua(chg, 1500000, true);
++	} else if (apsd_res & SMB5_RESULT_FLOAT_BIT) {
++		chg->proto = SMB5_PROTO_FLOAT;
++		chg->usb_type = POWER_SUPPLY_USB_TYPE_SDP;
++		smb5_set_icl_ua(chg, 500000, false);
++	} else {
++		chg->proto = SMB5_PROTO_SDP;
++		chg->usb_type = POWER_SUPPLY_USB_TYPE_SDP;
++		smb5_set_icl_ua(chg, 500000, false);
++	}
++
++	smb5_read_usbin_uv(chg, &vbus_uv);
++	smb5_read_usbin_ua(chg, &ibus_ua);
++	dev_info(chg->dev,
++		 "APSD=0x%02x RES=0x%02x QC=0x%02x -> %s ICL=%u mA FCC=%u mA FV=%u mV (VBUS=%d mV IBUS=%d mA)\n",
++		 apsd_st, apsd_res, qc_st, smb5_proto_names[chg->proto],
++		 chg->active_icl_ua / 1000, chg->active_fcc_ua / 1000,
++		 chg->active_fv_uv / 1000, vbus_uv / 1000, ibus_ua / 1000);
++
++	schedule_delayed_work(&chg->thermal_work,
++			      msecs_to_jiffies(SMB5_THERMAL_POLL_MS));
++	mutex_unlock(&chg->lock);
++	power_supply_changed(chg->usb_psy);
++}
++
++static irqreturn_t smb5_usbin_irq(int irq, void *data)
++{
++	struct pm8150b_chg *chg = data;
++
++	/* Reset one-shot rerun state on fresh plugin/source change */
++	if (irq == platform_get_irq_byname(to_platform_device(chg->dev),
++					   "usbin-plugin")) {
++		chg->apsd_rerun_issued = false;
++		chg->apsd_retries = 0;
++		chg->qc_tuned = false;
++	}
++	mod_delayed_work(system_wq, &chg->eval_work, msecs_to_jiffies(350));
++	return IRQ_HANDLED;
++}
++
++static int smb5_psy_notifier_cb(struct notifier_block *nb,
++				unsigned long event, void *data)
++{
++	struct pm8150b_chg *chg = container_of(nb, struct pm8150b_chg, psy_nb);
++	struct power_supply *psy = data;
++
++	if (event != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc || !psy->desc->name)
++		return NOTIFY_OK;
++
++	if (psy == chg->usb_psy)
++		return NOTIFY_OK;
++
++	if (strstarts(psy->desc->name, "tcpm-source-psy")) {
++		if (!chg->tcpm_psy_name[0])
++			strscpy(chg->tcpm_psy_name, psy->desc->name,
++				sizeof(chg->tcpm_psy_name));
++		mod_delayed_work(system_wq, &chg->eval_work,
++				 msecs_to_jiffies(150));
++	}
++
++	return NOTIFY_OK;
++}
++
++static int smb5_get_status(struct pm8150b_chg *chg, int *status)
++{
++	u8 reg = 0;
++	int rc;
++
++	if (!smb5_is_usbin_present(chg)) {
++		*status = POWER_SUPPLY_STATUS_DISCHARGING;
++		return 0;
++	}
++
++	rc = smb5_read(chg, SMB5_CHGR_STATUS_1, &reg);
++	if (rc < 0)
++		return rc;
++
++	switch (reg & SMB5_CHGR_STATUS_MASK) {
++	case SMB5_CHG_TRICKLE:
++	case SMB5_CHG_PRE:
++	case SMB5_CHG_FULLON:
++	case SMB5_CHG_TAPER:
++		*status = POWER_SUPPLY_STATUS_CHARGING;
++		break;
++	case SMB5_CHG_TERMINATE:
++	case SMB5_CHG_INHIBIT:
++		*status = POWER_SUPPLY_STATUS_FULL;
++		break;
++	default:
++		*status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		break;
++	}
++	return 0;
++}
++
++static int smb5_get_property(struct power_supply *psy,
++			     enum power_supply_property psp,
++			     union power_supply_propval *val)
++{
++	struct pm8150b_chg *chg = power_supply_get_drvdata(psy);
++	u8 reg = 0;
++	int tmp = 0, rc;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = smb5_is_usbin_present(chg) ? 1 : 0;
++		return 0;
++	case POWER_SUPPLY_PROP_STATUS:
++		return smb5_get_status(chg, &val->intval);
++	case POWER_SUPPLY_PROP_USB_TYPE:
++		val->intval = chg->usb_type;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		return smb5_read_usbin_uv(chg, &val->intval);
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		return smb5_read_usbin_ua(chg, &val->intval);
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		rc = smb5_read(chg, SMB5_DCDC_AICL_ICL_STATUS, &reg);
++		if (rc < 0)
++			return rc;
++		val->intval = reg * SMB5_ICL_STEP_UA;
++		return 0;
++	case POWER_SUPPLY_PROP_CURRENT_MAX:
++		rc = smb5_read(chg, SMB5_DCDC_ICL_MAX_STATUS, &reg);
++		if (rc < 0)
++			return rc;
++		val->intval = reg * SMB5_ICL_STEP_UA;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		val->intval = chg->active_fcc_ua;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
++		val->intval = chg->active_fv_uv;
++		return 0;
++	case POWER_SUPPLY_PROP_TEMP:
++		rc = smb5_read_chg_temp_mdeg(chg, &tmp);
++		if (rc < 0)
++			return rc;
++		val->intval = tmp / 100;
++		return 0;
++	case POWER_SUPPLY_PROP_MANUFACTURER:
++		val->strval = "Qualcomm";
++		return 0;
++	case POWER_SUPPLY_PROP_MODEL_NAME:
++		val->strval = "PM8150B SMB5";
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int smb5_set_property(struct power_supply *psy,
++			     enum power_supply_property psp,
++			     const union power_supply_propval *val)
++{
++	struct pm8150b_chg *chg = power_supply_get_drvdata(psy);
++	int rc = 0;
++
++	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
++		return -EINVAL;
++
++	mutex_lock(&chg->lock);
++	chg->user_icl_cap_ua = max(val->intval, 0);
++	if (chg->online)
++		rc = smb5_set_icl_ua(chg,
++				     chg->user_icl_cap_ua ?: chg->usb_icl_max_ua,
++				     chg->user_icl_cap_ua > 500000 || !chg->user_icl_cap_ua);
++	mutex_unlock(&chg->lock);
++	return rc;
++}
++
++static int smb5_property_is_writeable(struct power_supply *psy,
++				      enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
++}
++
++static ssize_t charger_protocol_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct pm8150b_chg *chg = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", smb5_proto_names[chg->proto]);
++}
++static DEVICE_ATTR_RO(charger_protocol);
++
++static ssize_t rerun_apsd_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct pm8150b_chg *chg = dev_get_drvdata(dev);
++
++	mutex_lock(&chg->lock);
++	chg->apsd_rerun_issued = false;
++	chg->apsd_retries = 0;
++	chg->qc_tuned = false;
++	mutex_unlock(&chg->lock);
++	mod_delayed_work(system_wq, &chg->eval_work, 0);
++	return count;
++}
++static DEVICE_ATTR_WO(rerun_apsd);
++
++static struct attribute *smb5_attrs[] = {
++	&dev_attr_charger_protocol.attr,
++	&dev_attr_rerun_apsd.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(smb5);
++
++static enum power_supply_property smb5_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_USB_TYPE,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_CURRENT_MAX,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_MANUFACTURER,
++	POWER_SUPPLY_PROP_MODEL_NAME,
++};
++
++static const struct power_supply_desc smb5_psy_desc = {
++	.name = "pm8150b-usb",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
++		     BIT(POWER_SUPPLY_USB_TYPE_SDP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD) |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS),
++	.properties = smb5_props,
++	.num_properties = ARRAY_SIZE(smb5_props),
++	.get_property = smb5_get_property,
++	.set_property = smb5_set_property,
++	.property_is_writeable = smb5_property_is_writeable,
++};
++
++static void smb5_unreg_notifier(void *data)
++{
++	struct pm8150b_chg *chg = data;
++
++	power_supply_unreg_notifier(&chg->psy_nb);
++}
++
++static int smb5_find_tcpm_cb(struct power_supply *psy, void *data)
++{
++	struct pm8150b_chg *chg = data;
++
++	if (psy && psy->desc && psy->desc->name &&
++	    strstarts(psy->desc->name, "tcpm-source-psy")) {
++		strscpy(chg->tcpm_psy_name, psy->desc->name,
++			sizeof(chg->tcpm_psy_name));
++		return 1;
++	}
++	return 0;
++}
++
++static int pm8150b_chg_probe(struct platform_device *pdev)
++{
++	struct power_supply_config psy_cfg = {};
++	struct pm8150b_chg *chg;
++	int irq, rc;
++
++	chg = devm_kzalloc(&pdev->dev, sizeof(*chg), GFP_KERNEL);
++	if (!chg)
++		return -ENOMEM;
++
++	chg->dev = &pdev->dev;
++	mutex_init(&chg->lock);
++	platform_set_drvdata(pdev, chg);
++
++	chg->regmap = dev_get_regmap(pdev->dev.parent, NULL);
++	if (!chg->regmap)
++		return dev_err_probe(chg->dev, -ENODEV, "missing parent regmap\n");
++
++	rc = device_property_read_u32(chg->dev, "reg", &chg->base);
++	if (rc < 0)
++		return dev_err_probe(chg->dev, rc, "missing reg property\n");
++
++	chg->fv_max_uv = 4400000;
++	chg->fcc_max_ua = 4200000;
++	chg->usb_icl_max_ua = 2000000;
++	chg->pd_max_power_uw = 20000000;
++	chg->hvdcp_target_uv = 9800000;
++	device_property_read_u32(chg->dev, "qcom,fv-max-uv", &chg->fv_max_uv);
++	device_property_read_u32(chg->dev, "qcom,fcc-max-ua", &chg->fcc_max_ua);
++	device_property_read_u32(chg->dev, "qcom,usb-icl-max-ua",
++				 &chg->usb_icl_max_ua);
++	device_property_read_u32(chg->dev, "qcom,pd-max-power-uw",
++				 &chg->pd_max_power_uw);
++	device_property_read_u32(chg->dev, "qcom,hvdcp-target-uv",
++				 &chg->hvdcp_target_uv);
++
++	chg->usb_in_v_chan = devm_iio_channel_get(chg->dev, "usb_in_v");
++	if (IS_ERR(chg->usb_in_v_chan))
++		return dev_err_probe(chg->dev, PTR_ERR(chg->usb_in_v_chan),
++				     "waiting for usb_in_v ADC\n");
++
++	chg->usb_in_i_chan = devm_iio_channel_get(chg->dev, "usb_in_i");
++	if (IS_ERR(chg->usb_in_i_chan))
++		return dev_err_probe(chg->dev, PTR_ERR(chg->usb_in_i_chan),
++				     "waiting for usb_in_i ADC\n");
++
++	chg->chg_temp_chan = devm_iio_channel_get(chg->dev, "chg_temp");
++	if (IS_ERR(chg->chg_temp_chan))
++		return dev_err_probe(chg->dev, PTR_ERR(chg->chg_temp_chan),
++				     "waiting for chg_temp ADC\n");
++
++	rc = devm_delayed_work_autocancel(chg->dev, &chg->eval_work,
++					  smb5_eval_work_fn);
++	if (rc)
++		return rc;
++
++	rc = devm_delayed_work_autocancel(chg->dev, &chg->thermal_work,
++					  smb5_thermal_work_fn);
++	if (rc)
++		return rc;
++
++	/* Configure QC2 max=9V and QC3 max=25 pulses (~10.0V from 5V) */
++	smb5_write(chg, SMB5_USBIN_HVDCP_PULSE_MAX,
++		   SMB5_HVDCP_QC2_MAX_9V | 25);
++
++	psy_cfg.drv_data = chg;
++	psy_cfg.fwnode = dev_fwnode(chg->dev);
++	chg->usb_psy = devm_power_supply_register(chg->dev, &smb5_psy_desc,
++						  &psy_cfg);
++	if (IS_ERR(chg->usb_psy))
++		return dev_err_probe(chg->dev, PTR_ERR(chg->usb_psy),
++				     "failed to register pm8150b-usb psy\n");
++
++	/* Locate already-registered tcpm-source-psy if present */
++	power_supply_for_each_psy(chg, smb5_find_tcpm_cb);
++
++	chg->psy_nb.notifier_call = smb5_psy_notifier_cb;
++	rc = power_supply_reg_notifier(&chg->psy_nb);
++	if (rc)
++		return dev_err_probe(chg->dev, rc,
++				     "failed to register psy notifier\n");
++	rc = devm_add_action_or_reset(chg->dev, smb5_unreg_notifier, chg);
++	if (rc)
++		return rc;
++
++	irq = platform_get_irq_byname(pdev, "usbin-plugin");
++	if (irq > 0) {
++		rc = devm_request_threaded_irq(chg->dev, irq, NULL,
++					       smb5_usbin_irq, IRQF_ONESHOT,
++					       "pm8150b-usbin-plugin", chg);
++		if (rc)
++			return dev_err_probe(chg->dev, rc,
++					     "failed to request usbin-plugin irq\n");
++	}
++
++	irq = platform_get_irq_byname(pdev, "usbin-source-change");
++	if (irq > 0) {
++		rc = devm_request_threaded_irq(chg->dev, irq, NULL,
++					       smb5_usbin_irq, IRQF_ONESHOT,
++					       "pm8150b-usbin-src", chg);
++		if (rc)
++			return dev_err_probe(chg->dev, rc,
++					     "failed to request usbin-source-change irq\n");
++	}
++
++	/* Trigger initial evaluation shortly after probe */
++	schedule_delayed_work(&chg->eval_work, msecs_to_jiffies(300));
++	dev_info(chg->dev,
++		 "PM8150B SMB5 charger initialized (FV=%u mV FCC=%u mA ICL=%u mA PDmax=%u mW)\n",
++		 chg->fv_max_uv / 1000, chg->fcc_max_ua / 1000,
++		 chg->usb_icl_max_ua / 1000, chg->pd_max_power_uw / 1000);
++	return 0;
++}
++
++static void pm8150b_chg_shutdown(struct platform_device *pdev)
++{
++	struct pm8150b_chg *chg = platform_get_drvdata(pdev);
++
++	cancel_delayed_work_sync(&chg->eval_work);
++	cancel_delayed_work_sync(&chg->thermal_work);
++	mutex_lock(&chg->lock);
++	smb5_hvdcp_reset_to_5v(chg);
++	mutex_unlock(&chg->lock);
++}
++
++static int pm8150b_chg_suspend(struct device *dev)
++{
++	struct pm8150b_chg *chg = dev_get_drvdata(dev);
++
++	cancel_delayed_work_sync(&chg->thermal_work);
++	return 0;
++}
++
++static int pm8150b_chg_resume(struct device *dev)
++{
++	struct pm8150b_chg *chg = dev_get_drvdata(dev);
++
++	if (smb5_is_usbin_present(chg))
++		schedule_delayed_work(&chg->eval_work, msecs_to_jiffies(300));
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(pm8150b_chg_pm_ops,
++				pm8150b_chg_suspend, pm8150b_chg_resume);
++
++static const struct of_device_id pm8150b_chg_of_match[] = {
++	{ .compatible = "qcom,pm8150b-charger" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pm8150b_chg_of_match);
++
++static struct platform_driver pm8150b_chg_driver = {
++	.probe = pm8150b_chg_probe,
++	.shutdown = pm8150b_chg_shutdown,
++	.driver = {
++		.name = "qcom-pm8150b-charger",
++		.of_match_table = pm8150b_chg_of_match,
++		.dev_groups = smb5_groups,
++		.pm = pm_sleep_ptr(&pm8150b_chg_pm_ops),
++	},
++};
++module_platform_driver(pm8150b_chg_driver);
++
++MODULE_DESCRIPTION("Qualcomm PM8150B SMB5 QC2.0/QC3.0 and USB-C PD Charger Driver");
++MODULE_LICENSE("GPL");

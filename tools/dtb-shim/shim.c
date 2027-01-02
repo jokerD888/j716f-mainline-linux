@@ -49,15 +49,15 @@ static inline void write_be64(uint8_t *p, uint64_t v)
 	p[7] = (uint8_t)(v);
 }
 
-static int str_eq(const char *a, const char *b)
+static int str_eq_bounded(const char *a, const char *b, uint32_t max_a)
 {
-	while (*a && *b) {
-		if (*a != *b)
+	uint32_t i = 0;
+	while (i < max_a && a[i] && b[i]) {
+		if (a[i] != b[i])
 			return 0;
-		a++;
-		b++;
+		i++;
 	}
-	return *a == *b;
+	return (i < max_a) && (a[i] == '\0') && (b[i] == '\0');
 }
 
 static int node_name_matches(const char *node, const char *target)
@@ -87,23 +87,22 @@ static uint8_t *fdt_find_top_prop(uint8_t *fdt, const char *target_node,
 	if (!fdt || read_be32(fdt) != FDT_MAGIC)
 		return NULL;
 
-	uint32_t total_sz   = read_be32(fdt + 4);
-	uint32_t off_struct = read_be32(fdt + 8);
+	uint32_t total_sz    = read_be32(fdt + 4);
+	uint32_t off_struct  = read_be32(fdt + 8);
 	uint32_t off_strings = read_be32(fdt + 12);
-	uint32_t sz_struct  = read_be32(fdt + 36);
+	uint32_t sz_struct   = read_be32(fdt + 36);
 
-	if (off_struct >= total_sz || off_strings >= total_sz)
+	if (total_sz < 40U || off_struct >= total_sz || off_strings >= total_sz)
 		return NULL;
 
 	uint32_t pos = off_struct;
-	uint32_t end = off_struct + sz_struct;
-	if (end > total_sz)
-		end = total_sz;
+	uint32_t avail_struct = total_sz - off_struct;
+	uint32_t end = off_struct + (sz_struct < avail_struct ? sz_struct : avail_struct);
 
 	int depth = -1;
 	int in_target = 0;
 
-	while (pos + 4 <= end) {
+	while (pos <= end && end - pos >= 4U) {
 		uint32_t tok = read_be32(fdt + pos);
 		pos += 4;
 
@@ -112,31 +111,39 @@ static uint8_t *fdt_find_top_prop(uint8_t *fdt, const char *target_node,
 			uint32_t nlen = 0;
 			while (pos + nlen < end && name[nlen] != '\0')
 				nlen++;
-			pos = align4(pos + nlen + 1);
+			if (pos + nlen >= end)
+				break;
+			pos = align4(pos + nlen + 1U);
 			depth++;
 			if (depth == 1 && node_name_matches(name, target_node))
 				in_target = 1;
 		} else if (tok == FDT_END_NODE) {
+			if (depth < 0)
+				break;
 			if (depth == 1)
 				in_target = 0;
 			depth--;
 		} else if (tok == FDT_PROP) {
-			if (pos + 8 > end)
+			if (end - pos < 8U)
 				break;
 			uint32_t plen = read_be32(fdt + pos);
 			uint32_t nameoff = read_be32(fdt + pos + 4);
 			pos += 8;
-			if (pos + plen > end)
+			if (plen > end - pos)
 				break;
-			if (in_target && depth == 1 && off_strings + nameoff < total_sz) {
+			if (in_target && depth == 1 && nameoff < total_sz - off_strings) {
 				const char *pname = (const char *)(fdt + off_strings + nameoff);
-				if (str_eq(pname, target_prop)) {
+				uint32_t max_name = total_sz - off_strings - nameoff;
+				if (str_eq_bounded(pname, target_prop, max_name)) {
 					if (out_len)
 						*out_len = plen;
 					return fdt + pos;
 				}
 			}
-			pos = align4(pos + plen);
+			uint32_t aligned = align4(plen);
+			if (aligned < plen || aligned > end - pos)
+				break;
+			pos += aligned;
 		} else if (tok == FDT_NOP) {
 			continue;
 		} else if (tok == FDT_END) {
@@ -198,7 +205,8 @@ static void clean_dcache_range(uint64_t start, uint64_t size)
 	uint64_t addr = start & ~63ULL;
 	uint64_t end  = start + size;
 	while (addr < end) {
-		__asm__ volatile("dc cvac, %0" :: "r"(addr) : "memory");
+		/* Clean and invalidate to PoC per ARM64 boot protocol (MMU off) */
+		__asm__ volatile("dc civac, %0" :: "r"(addr) : "memory");
 		addr += 64;
 	}
 	__asm__ volatile("dsb sy\n"
@@ -243,9 +251,9 @@ uint64_t shim_main(void *abl_fdt, uint64_t shim_base, uint64_t *out_dtb)
 	uint64_t k_dst = ((k_src + 0x1fffffULL) & ~0x1fffffULL) + k_text_off;
 	memmove_u64(k_dst, k_src, k_file_sz);
 
-	/* 3. Flush caches to PoC and invalidate I-cache before jumping to Linux */
+	/* 3. Clean+invalidate caches to PoC (including kernel BSS tail) before jumping to Linux */
 	clean_dcache_range(ml_dtb_addr, meta->dtb_size);
-	clean_dcache_range(k_dst, k_file_sz);
+	clean_dcache_range(k_dst, meta->kernel_img_sz > k_file_sz ? meta->kernel_img_sz : k_file_sz);
 
 	*out_dtb = ml_dtb_addr;
 	return k_dst;
